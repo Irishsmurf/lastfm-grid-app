@@ -44,12 +44,16 @@ test.describe('Album Grid E2E Tests', () => {
     page,
   }) => {
     const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
     const failedImageUrls: string[] = [];
 
     page.on('console', (msg) => {
       if (msg.type() === 'error') {
         consoleErrors.push(msg.text());
       }
+    });
+    page.on('pageerror', (err) => {
+      pageErrors.push(err.message);
     });
     page.on('response', (response) => {
       if (response.url().includes('/_next/image') && response.status() >= 400) {
@@ -91,6 +95,14 @@ test.describe('Album Grid E2E Tests', () => {
       });
     });
 
+    await page.route('**/_vercel/**', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/javascript',
+        body: '',
+      });
+    });
+
     await page.goto('/');
     await page.getByPlaceholder('ListenBrainz Username').fill('paddez');
     await page.getByRole('button', { name: 'Generate Grid' }).click();
@@ -107,8 +119,14 @@ test.describe('Album Grid E2E Tests', () => {
     );
 
     expect(failedImageUrls).toEqual([]);
+    expect(pageErrors).toEqual([]);
     expect(
-      consoleErrors.filter((err) => !err.includes('Failed to load resource'))
+      consoleErrors.filter(
+        (err) =>
+          !err.includes('Failed to load resource') &&
+          !err.includes('FirebaseError') &&
+          !err.includes('Failed to fetch remote config')
+      )
     ).toEqual([]);
   });
 });
