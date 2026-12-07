@@ -3,10 +3,9 @@
 
 import { useState, useEffect, useRef } from 'react';
 import Image from 'next/image';
-// Removed direct Firebase SDK imports for FTUE: getRemoteConfig, getValue, getApp
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { cn } from '@/lib/utils'; // Added for conditional classnames
+import { cn } from '@/lib/utils';
 import {
   Select,
   SelectContent,
@@ -15,13 +14,23 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { Segmented } from '@/components/ui/segmented';
-import { FileImage, LayoutGrid, Share2, Check, Loader2 } from 'lucide-react'; // Added Share2, Check, Loader2, LayoutGrid
-import type { MinimizedAlbum } from '@/lib/minimizedLastfmService'; // Import MinimizedAlbum
+import { AlbumCoverImage } from '@/components/album-cover-image';
+import { copyToClipboard } from '@/lib/clipboard';
+import {
+  albumSpotifyKey,
+  getOwnRecordValue,
+  isValidMbid,
+  isValidSpotifyUrl,
+} from '@/lib/validation';
+import { FileImage, LayoutGrid, Share2, Check, Loader2 } from 'lucide-react';
+import type { MinimizedAlbum } from '@/lib/minimizedLastfmService';
 import { trackEvent } from '@/lib/analytics';
-// Imported from the Firebase-free defaults module. Importing these from
-// '@/lib/firebase' pulled firebase/app + firebase/remote-config into this page's
-// first-load bundle; the SDK is now loaded lazily, only where it's actually used.
+// Imported from the Firebase-free defaults module so the SDK stays off the initial bundle.
 import { defaultRemoteConfig } from '@/lib/remoteConfigDefaults';
+
+const STORAGE_USERNAME_KEY = 'listenbrainz_username';
+const IMAGE_LOAD_TIMEOUT_MS = 8000;
+const SPOTIFY_FALLBACK_CONCURRENCY = 4;
 
 const timeRanges = {
   '7day': 'Last Week',
@@ -33,11 +42,11 @@ const timeRanges = {
 };
 
 interface Album {
-  // This is the local interface in app/page.tsx
   name: string;
   artist: Artist;
-  imageUrl: string; // Changed from image: Array<AlbumImage>
+  imageUrl: string;
   mbid: string;
+  mbidType?: 'release' | 'release-group';
   playcount: number;
 }
 
@@ -53,20 +62,30 @@ export default function Home() {
     defaultRemoteConfig.default_time_period
   );
   const [albums, setAlbums] = useState<Album[]>([]);
+  const [fetchedMeta, setFetchedMeta] = useState<{
+    username: string;
+    timeRange: string;
+  } | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [statsUnavailable, setStatsUnavailable] = useState(false);
 
   const [jpgImageCache, setJpgImageCache] = useState<{
     withLabels: string;
     withoutLabels: string;
   }>({ withLabels: '', withoutLabels: '' });
+  const [jpgDimensions, setJpgDimensions] = useState<{
+    width: number;
+    height: number;
+  }>({ width: 1800, height: 1800 });
   const [isJpgView, setIsJpgView] = useState<boolean>(false);
-  // Drives the fade/scale animation that plays while swapping between the
-  // grid and JPG views; decoupled from isJpgView so the outgoing content can
-  // stay mounted and animate out before the underlying data flips.
   const [viewPhase, setViewPhase] = useState<'idle' | 'out' | 'in'>('idle');
   const [isPreparingJpg, setIsPreparingJpg] = useState(false);
   const transitionTimeoutsRef = useRef<ReturnType<typeof setTimeout>[]>([]);
+  const fetchAbortRef = useRef<AbortController | null>(null);
+  const jpgGenIdRef = useRef(0);
+  const userChangedRangeRef = useRef(false);
+
   const [fadeInStates, setFadeInStates] = useState<{ [key: number]: boolean }>(
     {}
   );
@@ -74,7 +93,7 @@ export default function Home() {
     Record<string, string | null>
   >({});
   const [isGridUpdating, setIsGridUpdating] = useState(false);
-  const [showSpinner, setShowSpinner] = useState(false); // New state for spinner
+  const [showSpinner, setShowSpinner] = useState(false);
   const [sharedId, setSharedId] = useState<string | null>(null);
   const [isSharing, setIsSharing] = useState(false);
   const [shareCopied, setShareCopied] = useState(false);
@@ -86,7 +105,7 @@ export default function Home() {
   const [isFirstTimeUser, setIsFirstTimeUser] = useState(false);
   const [ftueEnabled, setFtueEnabled] = useState(
     defaultRemoteConfig.ftue_enabled
-  ); // Default to true as per spec
+  );
   const [welcomeMessageVariant, setWelcomeMessageVariant] = useState(
     defaultRemoteConfig.welcome_message_variant
   );
@@ -108,23 +127,17 @@ export default function Home() {
 
   // Combined useEffect for localStorage and FTUE logic
   useEffect(() => {
-    // First-time user check (runs only on client)
     const hasVisitedBefore = localStorage.getItem('has_visited_before');
     if (!hasVisitedBefore) {
       localStorage.setItem('has_visited_before', 'true');
       setIsFirstTimeUser(true);
     }
 
-    // Load username from localStorage
-    const storedUsername = localStorage.getItem('username');
+    const storedUsername = localStorage.getItem(STORAGE_USERNAME_KEY);
     if (storedUsername) {
       setUsername(storedUsername);
     }
 
-    // FTUE Logic - Fetch and Apply Remote Config if it's a first-time user.
-    // The Firebase SDK is imported dynamically so it stays out of the initial
-    // bundle: only genuinely first-time visitors ever pay to download it, and the
-    // useState defaults above already cover everyone else.
     if (!hasVisitedBefore) {
       void (async () => {
         try {
@@ -155,91 +168,98 @@ export default function Home() {
 
           if (shouldPrefill && !storedUsername && exampleUser) {
             setUsername(exampleUser);
-            // Do NOT save this example username to localStorage immediately,
-            // let the normal flow save it if the user proceeds.
           }
-        } catch (error) {
+        } catch (err) {
           console.error(
             'FTUE: Error getting remote config values for FTUE:',
-            error
+            err
           );
-          // Defaults set in useState will be used.
         }
       })();
     }
-  }, []); // Empty dependency array: runs once on mount
+  }, []);
 
-  // Separate useEffect for existing remote config logic (default_time_period)
-  // This ensures it runs independently of FTUE logic.
+  // Separate useEffect for Remote Config default_time_period
   useEffect(() => {
     const fetchDefaultTimePeriod = async () => {
       try {
-        // Dynamically imported so the Firebase SDK stays off the critical path.
-        // The select already renders with the default from useState, so resolving
-        // this a moment later is invisible.
         const { getRemoteConfigValue } = await import('@/lib/firebase');
         const remoteTimePeriodValue = getRemoteConfigValue(
           'default_time_period'
         );
         let remoteTimePeriod = remoteTimePeriodValue.asString();
 
-        // Fallback if the value from remote config is empty or somehow not yet available
         if (!remoteTimePeriod && defaultRemoteConfig.default_time_period) {
           remoteTimePeriod = defaultRemoteConfig.default_time_period;
-          console.warn(
-            `'default_time_period' was empty from Remote Config, using in-lib default: '${remoteTimePeriod}'.`
-          );
+        }
+
+        if (userChangedRangeRef.current) {
+          return;
         }
 
         if (remoteTimePeriod && remoteTimePeriod in timeRanges) {
           setTimeRange(remoteTimePeriod);
         } else {
-          // Fallback to a hardcoded '1month' if even the lib default is invalid or not in timeRanges
           setTimeRange('1month');
-          console.warn(
-            `Invalid or missing 'default_time_period' in Remote Config: '${remoteTimePeriod}'. Using hardcoded default '1month'.`
-          );
         }
-      } catch (error) {
+      } catch (err) {
         console.error(
           'Error fetching default time period from Remote Config (using lib):',
-          error
+          err
         );
-        setTimeRange(defaultRemoteConfig.default_time_period || '1month'); // Fallback on error
+        if (!userChangedRangeRef.current) {
+          setTimeRange(defaultRemoteConfig.default_time_period || '1month');
+        }
       }
     };
 
     fetchDefaultTimePeriod();
   }, []);
 
-  const fetchTopAlbums = async () => {
-    // Fetching a new grid is the primary action and always resets to the
-    // grid view instantly, bypassing the animated toggle entirely — cancel
-    // any in-flight view-swap transition so it can't leave viewPhase stuck.
+  useEffect(() => {
+    return () => {
+      fetchAbortRef.current?.abort();
+    };
+  }, []);
+
+  const fetchTopAlbums = async (
+    periodOverride?: string | React.SyntheticEvent
+  ) => {
+    const activePeriod =
+      typeof periodOverride === 'string' ? periodOverride : timeRange;
+
+    jpgGenIdRef.current += 1;
     clearPendingTransitionTimers();
     setViewPhase('idle');
     setIsPreparingJpg(false);
     setIsJpgView(false);
-    // Invalidate any previously generated JPGs. The cache is keyed only by
-    // label state, not by the album set, so leaving it intact would let a
-    // stale JPG from the prior grid surface when toggling labels on the new
-    // grid (e.g. generate 3×3 → JPG → Labels → generate 5×5 → JPG → Labels Off
-    // would otherwise show the old 3×3 image).
     setJpgImageCache({ withLabels: '', withoutLabels: '' });
-    if (!username) {
+
+    const trimmedUsername = username.trim();
+    if (!trimmedUsername) {
       setError('Please enter a username');
+      setStatsUnavailable(false);
       return;
     }
+    if (trimmedUsername !== username) {
+      setUsername(trimmedUsername);
+    }
+
+    fetchAbortRef.current?.abort();
+    const abortController = new AbortController();
+    fetchAbortRef.current = abortController;
 
     setLoading(true);
-    setIsGridUpdating(true); // Set isGridUpdating to true
+    setIsGridUpdating(true);
     setError('');
-    setSharedId(null); // Reset sharedId on new fetch
-    setShareCopied(false); // Reset share copied status
+    setStatsUnavailable(false);
+    setSharedId(null);
+    setShareCopied(false);
 
     try {
       const response = await fetch(
-        `/api/albums?username=${encodeURIComponent(username)}&period=${timeRange}&limit=${gridSize}`
+        `/api/albums?username=${encodeURIComponent(trimmedUsername)}&period=${activePeriod}&limit=${gridSize}`,
+        { signal: abortController.signal }
       );
 
       if (!response.ok) {
@@ -252,57 +272,58 @@ export default function Home() {
       const responseData = await response.json();
 
       if (responseData && Array.isArray(responseData.albums)) {
-        // responseData.albums is MinimizedAlbum[]
-        // MinimizedAlbum has: name: string, artist: { name: string, mbid: string }, imageUrl: string, mbid: string, playcount: number
         const albumData: Album[] = responseData.albums
           .slice(0, gridSize)
           .map((apiAlbum: MinimizedAlbum) => ({
-            // Changed any to MinimizedAlbum
             name: apiAlbum.name,
             artist: {
               name: apiAlbum.artist.name,
               mbid: apiAlbum.artist.mbid,
-              url: '', // Local Album interface has url, MinimizedAlbum's artist does not
+              url: '',
             },
             imageUrl: apiAlbum.imageUrl,
             mbid: apiAlbum.mbid,
+            ...(apiAlbum.mbidType ? { mbidType: apiAlbum.mbidType } : {}),
             playcount: apiAlbum.playcount,
           }));
 
-        // Spotify links come back inline, so the grid can render complete on the
-        // first pass instead of firing one request per album after it mounts.
         setSpotifyLinks(
           responseData.spotify && typeof responseData.spotify === 'object'
             ? responseData.spotify
             : {}
         );
         setAlbums(albumData);
-
-        // The share record is no longer created here — /api/albums is a pure read
-        // so it can be cached at the CDN. The id is minted on demand when the user
-        // actually clicks Share (see handleShareGrid).
         setSharedId(null);
 
         if (albumData.length > 0) {
+          setFetchedMeta({
+            username: trimmedUsername,
+            timeRange: activePeriod,
+          });
           trackEvent('generate_grid', {
-            username,
-            time_range: timeRange,
+            time_range: activePeriod,
             grid_size: gridSize,
           });
-        }
-
-        if (albumData.length === 0) {
-          setError('No albums found for this user and period.');
+        } else {
+          setFetchedMeta(null);
+          if (responseData.reason === 'stats_unavailable') {
+            setStatsUnavailable(true);
+            setError('');
+          } else {
+            setError('No albums found for this user and period.');
+          }
         }
       } else {
         console.error('Invalid API response structure', responseData);
         throw new Error('Invalid API response structure.');
       }
 
-      // Save username to localStorage after successful fetch
-      localStorage.setItem('username', username);
-      setIsGridUpdating(false); // Set isGridUpdating to false
+      localStorage.setItem(STORAGE_USERNAME_KEY, trimmedUsername);
+      setIsGridUpdating(false);
     } catch (err: Error | unknown) {
+      if (abortController.signal.aborted) {
+        return;
+      }
       console.error('An error occurred: ', err);
       if (err instanceof Error) {
         setError(err.message);
@@ -311,31 +332,37 @@ export default function Home() {
         console.error('Unknown error details:', err);
       }
       trackEvent('generate_grid_failed', {
-        time_range: timeRange,
+        time_range: activePeriod,
         error_reason: err instanceof Error ? err.message : 'unknown_error',
       });
-      setSharedId(null); // Ensure sharedId is reset on error
-      setAlbums([]); // Clear albums on error
+      setFetchedMeta(null);
+      setSharedId(null);
+      setAlbums([]);
     } finally {
-      setLoading(false);
-      setIsGridUpdating(false); // Ensure isGridUpdating is reset
+      if (fetchAbortRef.current === abortController) {
+        setLoading(false);
+        setIsGridUpdating(false);
+      }
     }
   };
 
   const generateImage = async (withLabels?: boolean): Promise<boolean> => {
     if (albums.length === 0) return false;
+    const genId = ++jpgGenIdRef.current;
     const labelsEnabled = withLabels ?? showAlbumLabels;
 
-    const cols = Math.round(Math.sqrt(albums.length));
+    const cols = Math.ceil(Math.sqrt(albums.length));
+    const rows = Math.ceil(albums.length / cols);
     const canvasSize = 1800;
     const cellSize = canvasSize / cols;
+    const canvasHeight = Math.round(cellSize * rows);
 
     const canvas = document.createElement('canvas');
     const ctx = canvas.getContext('2d');
     if (!ctx) return false;
 
     canvas.width = canvasSize;
-    canvas.height = canvasSize;
+    canvas.height = canvasHeight;
 
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
@@ -345,20 +372,64 @@ export default function Home() {
 
     const loadImage = (url: string): Promise<HTMLImageElement> => {
       return new Promise((resolve, reject) => {
+        let settled = false;
+        const finishResolve = (el: HTMLImageElement) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timeoutId);
+          resolve(el);
+        };
+        const finishReject = (err: Error) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timeoutId);
+          reject(err);
+        };
+
+        const loadPlaceholder = () => {
+          if (settled) return;
+          const fallbackImg = document.createElement('img');
+          fallbackImg.onload = () => finishResolve(fallbackImg);
+          fallbackImg.onerror = () =>
+            finishReject(new Error('Failed to load placeholder image'));
+          fallbackImg.src = '/placeholder-album.svg';
+        };
+
+        const timeoutId = setTimeout(loadPlaceholder, IMAGE_LOAD_TIMEOUT_MS);
+
         if (!url) {
-          reject(new Error('No image URL provided'));
+          loadPlaceholder();
+          return;
+        }
+
+        let isDiscogsHost = false;
+        try {
+          isDiscogsHost = new URL(url).hostname === 'i.discogs.com';
+        } catch {
+          // Ignore URL parse error; handle below.
+        }
+
+        if (isDiscogsHost) {
+          const proxyImg = document.createElement('img');
+          proxyImg.onload = () => finishResolve(proxyImg);
+          proxyImg.onerror = loadPlaceholder;
+          proxyImg.src = `/_next/image?url=${encodeURIComponent(url)}&w=640&q=75`;
           return;
         }
 
         const img = document.createElement('img');
         img.crossOrigin = 'anonymous';
-        img.onload = () => resolve(img);
+        img.onload = () => finishResolve(img);
         img.onerror = () => {
-          const fallbackImg = document.createElement('img');
-          fallbackImg.src = '/placeholder-album.svg';
-          fallbackImg.onload = () => resolve(fallbackImg);
-          fallbackImg.onerror = () =>
-            reject(new Error('Failed to load placeholder image'));
+          if (settled) return;
+          if (/^https?:\/\//i.test(url)) {
+            const proxyImg = document.createElement('img');
+            proxyImg.onload = () => finishResolve(proxyImg);
+            proxyImg.onerror = loadPlaceholder;
+            proxyImg.src = `/_next/image?url=${encodeURIComponent(url)}&w=640&q=75`;
+          } else {
+            loadPlaceholder();
+          }
         };
         img.src = url;
       });
@@ -383,14 +454,15 @@ export default function Home() {
     };
 
     try {
-      // Loaded up front rather than one-at-a-time inside the draw loop. Serial
-      // awaits meant 25 sequential full-resolution downloads before the canvas
-      // was complete; the network can do them concurrently.
       const loadedImages = await Promise.all(
         albums.map((album) =>
           loadImage(album.imageUrl).catch(() => null as HTMLImageElement | null)
         )
       );
+
+      if (jpgGenIdRef.current !== genId) {
+        return false;
+      }
 
       for (let i = 0; i < albums.length; i++) {
         const x = (i % cols) * cellSize;
@@ -399,45 +471,20 @@ export default function Home() {
         try {
           const img = loadedImages[i];
           if (!img) throw new Error(`Image unavailable for ${albums[i].name}`);
-          ctx.drawImage(img, x, y, cellSize, cellSize);
-
-          if (labelsEnabled) {
-            const padding = 4;
-            const albumFontSize = Math.max(9, Math.round(cellSize / 25));
-            const artistFontSize = Math.max(8, Math.round(cellSize / 28));
-            const barHeight = albumFontSize + artistFontSize + padding * 3;
-
-            ctx.fillStyle = 'rgba(0, 0, 0, 0.6)';
-            ctx.fillRect(x, y + cellSize - barHeight, cellSize, barHeight);
-
-            ctx.textAlign = 'left';
-            const maxTextWidth = cellSize - padding * 2;
-
-            const albumFont = `bold ${albumFontSize}px Inter, sans-serif`;
-            const artistFont = `${artistFontSize}px Inter, sans-serif`;
-
-            ctx.fillStyle = '#FFFFFF';
-            ctx.font = albumFont;
-            ctx.fillText(
-              truncateText(albums[i].name, albumFont, maxTextWidth),
-              x + padding,
-              y + cellSize - barHeight + albumFontSize + padding
-            );
-
-            ctx.fillStyle = 'rgba(255, 255, 255, 0.8)';
-            ctx.font = artistFont;
-            ctx.fillText(
-              truncateText(albums[i].artist.name, artistFont, maxTextWidth),
-              x + padding,
-              y + cellSize - padding - 1
-            );
+          if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+            const sSize = Math.min(img.naturalWidth, img.naturalHeight);
+            const sx = (img.naturalWidth - sSize) / 2;
+            const sy = (img.naturalHeight - sSize) / 2;
+            ctx.drawImage(img, sx, sy, sSize, sSize, x, y, cellSize, cellSize);
+          } else {
+            ctx.drawImage(img, x, y, cellSize, cellSize);
           }
-        } catch (error) {
-          console.log('Image failed to load: ', error);
+        } catch (err) {
+          console.log('Image failed to load: ', err);
           ctx.fillStyle = '#f0f0f0';
           ctx.fillRect(x, y, cellSize, cellSize);
           ctx.fillStyle = '#666666';
-          ctx.font = '14px Inter';
+          ctx.font = '14px Archivo, sans-serif';
           ctx.textAlign = 'center';
           ctx.fillText(
             'Image not available',
@@ -445,16 +492,53 @@ export default function Home() {
             y + cellSize / 2
           );
         }
+
+        if (labelsEnabled) {
+          const padding = Math.max(8, Math.round(cellSize * 0.02));
+          const albumFontSize = Math.max(10, Math.round(cellSize / 24));
+          const artistFontSize = Math.max(9, Math.round(cellSize / 28));
+          const barHeight = albumFontSize + artistFontSize + padding * 3;
+
+          ctx.fillStyle = 'rgba(0, 0, 0, 0.65)';
+          ctx.fillRect(x, y + cellSize - barHeight, cellSize, barHeight);
+
+          ctx.textAlign = 'left';
+          const maxTextWidth = cellSize - padding * 2;
+
+          const albumFont = `bold ${albumFontSize}px Archivo, sans-serif`;
+          const artistFont = `${artistFontSize}px Archivo, sans-serif`;
+
+          ctx.fillStyle = '#FFFFFF';
+          ctx.font = albumFont;
+          ctx.fillText(
+            truncateText(albums[i].name, albumFont, maxTextWidth),
+            x + padding,
+            y + cellSize - barHeight + albumFontSize + padding * 0.85
+          );
+
+          ctx.fillStyle = 'rgba(255, 255, 255, 0.85)';
+          ctx.font = artistFont;
+          ctx.fillText(
+            truncateText(albums[i].artist.name, artistFont, maxTextWidth),
+            x + padding,
+            y + cellSize - padding * 0.9
+          );
+        }
       }
 
       const imageURL = canvas.toDataURL('image/jpeg', 0.95);
+      if (jpgGenIdRef.current !== genId) {
+        return false;
+      }
+
+      setJpgDimensions({ width: canvas.width, height: canvas.height });
       setJpgImageCache((prev) => ({
         ...prev,
         [labelsEnabled ? 'withLabels' : 'withoutLabels']: imageURL,
       }));
       return true;
-    } catch (error) {
-      console.error('Error generating image:', error);
+    } catch (err) {
+      console.error('Error generating image:', err);
       setError('Error generating image. Please try again.');
       return false;
     }
@@ -465,29 +549,32 @@ export default function Home() {
   };
 
   useEffect(() => {
-    if (albums.length > 0) {
-      const initialFadeInStates = albums.reduce(
+    if (albums.length === 0) {
+      setFadeInStates({});
+      return;
+    }
+
+    const initialFadeInStates = albums.reduce(
+      (acc, _, index) => {
+        acc[index] = false;
+        return acc;
+      },
+      {} as { [key: number]: boolean }
+    );
+    setFadeInStates(initialFadeInStates);
+
+    const timer = setTimeout(() => {
+      const activeFadeInStates = albums.reduce(
         (acc, _, index) => {
-          acc[index] = false;
+          acc[index] = true;
           return acc;
         },
         {} as { [key: number]: boolean }
       );
-      setFadeInStates(initialFadeInStates);
+      setFadeInStates(activeFadeInStates);
+    }, 20);
 
-      setTimeout(() => {
-        const activeFadeInStates = albums.reduce(
-          (acc, _, index) => {
-            acc[index] = true;
-            return acc;
-          },
-          {} as { [key: number]: boolean }
-        );
-        setFadeInStates(activeFadeInStates);
-      }, 20);
-    } else {
-      setFadeInStates({});
-    }
+    return () => clearTimeout(timer);
   }, [albums]);
 
   const clearPendingTransitionTimers = () => {
@@ -497,45 +584,60 @@ export default function Home() {
 
   useEffect(() => clearPendingTransitionTimers, []);
 
-  // Spotify links now arrive inline with /api/albums (see fetchTopAlbums), so there
-  // is no per-album request stage here any more. This effect only covers the rare
-  // case where the server hit its resolution deadline and returned a partial map.
+  // Bounded client-side fallback for any albums unresolved within the server's
+  // Spotify deadline (or skipped due to transient Spotify errors).
   useEffect(() => {
     if (albums.length === 0) return;
 
-    const unresolved = albums.filter(
-      (album) => album.mbid && !(album.mbid in spotifyLinks)
-    );
+    const unresolved = albums.filter((album) => {
+      if (!album.name?.trim() || !album.artist?.name?.trim()) return false;
+      const key = albumSpotifyKey(album);
+      return getOwnRecordValue(spotifyLinks, key) === undefined;
+    });
     if (unresolved.length === 0) return;
 
     let cancelled = false;
+    const controller = new AbortController();
+    let idx = 0;
+    const resolved: Record<string, string | null> = {};
 
-    Promise.allSettled(
-      unresolved.map(async (album) => {
-        const response = await fetch(
-          `/api/spotify-link?albumName=${encodeURIComponent(album.name)}&artistName=${encodeURIComponent(album.artist.name)}`
-        );
-        if (!response.ok) {
-          throw new Error(`Spotify link lookup failed: ${response.status}`);
+    const worker = async () => {
+      while (idx < unresolved.length) {
+        if (cancelled || controller.signal.aborted) return;
+        const album = unresolved[idx++];
+        const key = albumSpotifyKey(album);
+        try {
+          const response = await fetch(
+            `/api/spotify-link?albumName=${encodeURIComponent(album.name)}&artistName=${encodeURIComponent(album.artist.name)}`,
+            { signal: controller.signal }
+          );
+          if (!response.ok) {
+            resolved[key] = null;
+            continue;
+          }
+          const data = await response.json();
+          resolved[key] = isValidSpotifyUrl(data?.spotifyUrl)
+            ? data.spotifyUrl
+            : null;
+        } catch {
+          resolved[key] = null;
         }
-        const data = await response.json();
-        return { mbid: album.mbid, url: data.spotifyUrl ?? null };
-      })
-    ).then((results) => {
-      if (cancelled) return;
-
-      // Applied as one batched update rather than two per album, which previously
-      // re-rendered the whole grid up to 50 times as responses trickled in.
-      const resolved: Record<string, string | null> = {};
-      for (const [i, result] of results.entries()) {
-        resolved[unresolved[i].mbid] =
-          result.status === 'fulfilled' ? result.value.url : null;
       }
+    };
+
+    Promise.all(
+      Array.from(
+        { length: Math.min(SPOTIFY_FALLBACK_CONCURRENCY, unresolved.length) },
+        worker
+      )
+    ).then(() => {
+      if (cancelled) return;
       setSpotifyLinks((prev) => ({ ...prev, ...resolved }));
     });
 
     return () => {
       cancelled = true;
+      controller.abort();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [albums]);
@@ -543,51 +645,21 @@ export default function Home() {
   useEffect(() => {
     let timer: NodeJS.Timeout;
     if (isGridUpdating) {
-      // When grid starts updating, set a timer to show spinner after fade-out
       timer = setTimeout(() => {
         setShowSpinner(true);
-      }, 500); // Corresponds to fade-out duration
+      }, 500);
     } else {
-      // When grid is not updating (or update finished), hide spinner immediately
       setShowSpinner(false);
     }
-    return () => clearTimeout(timer); // Cleanup timer
+    return () => clearTimeout(timer);
   }, [isGridUpdating]);
-
-  /**
-   * Copies text, falling back to a hidden textarea + execCommand.
-   *
-   * Safari only allows `clipboard.writeText` while a user gesture is still being
-   * handled, and creating the share link requires awaiting a POST first. When that
-   * await costs us the gesture, writeText rejects and the legacy path still works.
-   */
-  const copyToClipboard = async (text: string): Promise<boolean> => {
-    try {
-      await navigator.clipboard.writeText(text);
-      return true;
-    } catch {
-      try {
-        const textarea = document.createElement('textarea');
-        textarea.value = text;
-        textarea.setAttribute('readonly', '');
-        textarea.style.position = 'fixed';
-        textarea.style.opacity = '0';
-        document.body.appendChild(textarea);
-        textarea.select();
-        const ok = document.execCommand('copy');
-        document.body.removeChild(textarea);
-        return ok;
-      } catch {
-        return false;
-      }
-    }
-  };
 
   const handleShareGrid = async () => {
     if (albums.length === 0 || isSharing) return;
 
-    // Reuse the id if this grid has already been shared, so repeat clicks don't
-    // create duplicate Redis records.
+    const shareUsername = fetchedMeta?.username || username.trim();
+    const sharePeriod = fetchedMeta?.timeRange || timeRange;
+
     let id = sharedId;
 
     if (!id) {
@@ -597,13 +669,14 @@ export default function Home() {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            username,
-            period: timeRange,
+            username: shareUsername,
+            period: sharePeriod,
             albums: albums.map((album) => ({
               name: album.name,
               artist: { name: album.artist.name, mbid: album.artist.mbid },
               imageUrl: album.imageUrl,
               mbid: album.mbid,
+              ...(album.mbidType ? { mbidType: album.mbidType } : {}),
               playcount: album.playcount,
             })),
           }),
@@ -634,7 +707,7 @@ export default function Home() {
 
     if (copied) {
       setShareCopied(true);
-      trackEvent('share_grid', { username, shared_id: id });
+      trackEvent('share_grid', { shared_id: id });
       setTimeout(() => setShareCopied(false), 2000);
     } else {
       console.error('Failed to copy share link to clipboard');
@@ -646,7 +719,7 @@ export default function Home() {
   const VIEW_SWAP_IN_MS = 280;
 
   const handleToggleView = () => {
-    if (viewPhase !== 'idle' || isPreparingJpg) return;
+    if (viewPhase !== 'idle' || isPreparingJpg || isGeneratingLabels) return;
 
     trackEvent('view_toggle', { direction: isJpgView ? 'to_grid' : 'to_jpg' });
 
@@ -676,6 +749,7 @@ export default function Home() {
 
     if (isJpgView) {
       runOut(() => {
+        jpgGenIdRef.current += 1;
         setIsJpgView(false);
         setJpgImageCache({ withLabels: '', withoutLabels: '' });
         runIn();
@@ -684,8 +758,6 @@ export default function Home() {
       setIsPreparingJpg(true);
       generateImage().then((succeeded) => {
         setIsPreparingJpg(false);
-        // Don't animate into JPG view if generation failed — the error is
-        // already surfaced via setError, and there's no image to show.
         if (!succeeded) return;
         runOut(() => {
           setIsJpgView(true);
@@ -695,6 +767,10 @@ export default function Home() {
     }
   };
 
+  const displayUsername = fetchedMeta?.username ?? username;
+  const displayTimeRange = fetchedMeta?.timeRange ?? timeRange;
+  const gridCols = Math.max(1, Math.ceil(Math.sqrt(albums.length)));
+
   return (
     <div className="min-h-screen bg-background pb-16 px-4">
       <div className="max-w-4xl mx-auto">
@@ -703,14 +779,14 @@ export default function Home() {
           <div className="flex justify-center mb-5">
             <Image
               src="/logo.svg"
-              alt="LastFM Album Collage logo"
+              alt="ListenBrainz Album Collage logo"
               width={72}
               height={72}
               priority
             />
           </div>
           <h1 className="font-archivo font-black uppercase tracking-tight leading-none text-5xl sm:text-6xl lg:text-[5.5rem]">
-            LastFM Album <span className="text-brand-red">Collage</span>
+            ListenBrainz Album <span className="text-brand-red">Collage</span>
           </h1>
           <p className="mt-4 text-xs tracking-[0.18em] uppercase text-muted-foreground font-medium">
             Your listening history · your art
@@ -735,10 +811,18 @@ export default function Home() {
           <div className="flex flex-col md:flex-row gap-3 items-end md:items-center flex-wrap">
             <Input
               type="text"
-              placeholder="LastFM Username"
+              placeholder="ListenBrainz Username"
               value={username}
               onChange={(e) => setUsername(e.target.value)}
-              onKeyDown={(e) => e.key === 'Enter' && fetchTopAlbums()}
+              onKeyDown={(e) => {
+                if (
+                  e.key === 'Enter' &&
+                  !loading &&
+                  !e.nativeEvent.isComposing
+                ) {
+                  fetchTopAlbums();
+                }
+              }}
               className={cn(
                 'flex-1 h-10',
                 isFirstTimeUser &&
@@ -747,7 +831,13 @@ export default function Home() {
                   'animate-pulse border-2 border-brand-red ring-2 ring-brand-red/30'
               )}
             />
-            <Select value={timeRange} onValueChange={setTimeRange}>
+            <Select
+              value={timeRange}
+              onValueChange={(value) => {
+                userChangedRangeRef.current = true;
+                setTimeRange(value);
+              }}
+            >
               <SelectTrigger className="w-full md:w-[175px] h-10">
                 <SelectValue placeholder="Select time range" />
               </SelectTrigger>
@@ -785,6 +875,41 @@ export default function Home() {
             </Button>
           </div>
           {error && <p className="text-brand-red text-sm mt-3">{error}</p>}
+          {statsUnavailable && albums.length === 0 && (
+            <div className="mt-4 rounded border border-border bg-secondary/50 p-4 text-sm">
+              <p className="font-medium">
+                ListenBrainz has not calculated stats for this user and period
+                yet.
+              </p>
+              <p className="text-muted-foreground mt-1">
+                Quarterly and half-yearly charts are often unavailable on
+                ListenBrainz. Try one of these windows instead:
+              </p>
+              <div className="flex flex-wrap gap-2 mt-3">
+                {(
+                  [
+                    ['1month', 'Last Month'],
+                    ['12month', 'Last Year'],
+                    ['overall', 'Overall'],
+                  ] as const
+                ).map(([periodKey, label]) => (
+                  <Button
+                    key={periodKey}
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => {
+                      userChangedRangeRef.current = true;
+                      setTimeRange(periodKey);
+                      void fetchTopAlbums(periodKey);
+                    }}
+                  >
+                    {label}
+                  </Button>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
 
         {showSpinner && (
@@ -810,16 +935,15 @@ export default function Home() {
             {/* Results header: context + actions */}
             <div className="flex items-center justify-between mt-8 mb-3">
               <p className="text-sm">
-                <span className="font-semibold text-brand-red">{username}</span>
+                <span className="font-semibold text-brand-red">
+                  {displayUsername}
+                </span>
                 <span className="text-muted-foreground">
                   {' · '}
-                  {timeRanges[timeRange as keyof typeof timeRanges]}
+                  {timeRanges[displayTimeRange as keyof typeof timeRanges]}
                 </span>
               </p>
               <div className="flex gap-2">
-                {/* Shown whenever there's a grid to share. The share record is
-                    created on click rather than on grid generation, so /api/albums
-                    stays a cacheable pure read. */}
                 {albums.length > 0 && (
                   <Button
                     variant="outline"
@@ -840,24 +964,23 @@ export default function Home() {
                         : 'Share Grid'}
                   </Button>
                 )}
-                {/* Always mounted so it reserves its slot in the row. When not
-                    in JPG view it's hidden but keeps its footprint, so entering
-                    JPG view reveals it in place instead of pushing neighbors. */}
                 <Button
                   variant="outline"
                   size="sm"
                   onClick={async () => {
-                    const next = !showAlbumLabels;
+                    const prev = showAlbumLabels;
+                    const next = !prev;
                     setShowAlbumLabels(next);
                     const cached = next
                       ? jpgImageCache.withLabels
                       : jpgImageCache.withoutLabels;
-                    // Only spin while a new image is being generated. When the
-                    // requested variant is already cached the swap is instant.
                     if (!cached) {
                       setIsGeneratingLabels(true);
                       try {
-                        await generateImage(next);
+                        const ok = await generateImage(next);
+                        if (!ok) {
+                          setShowAlbumLabels(prev);
+                        }
                       } finally {
                         setIsGeneratingLabels(false);
                       }
@@ -867,14 +990,7 @@ export default function Home() {
                   aria-hidden={!isJpgView}
                   tabIndex={isJpgView ? undefined : -1}
                   className={cn(
-                    // min-width keeps the button from shrinking when its text
-                    // is swapped for the spinner, avoiding layout shift.
                     'gap-1.5 h-8 text-xs min-w-[5.5rem] transition-opacity duration-200',
-                    // Hidden but space-reserving outside JPG view to avoid the
-                    // row reflowing when the button appears. opacity (not
-                    // visibility) keeps the footprint while letting the button
-                    // fade in; disabled:opacity-0 overrides the base Button's
-                    // disabled:opacity-50 so it goes fully transparent.
                     !isJpgView
                       ? 'opacity-0 disabled:opacity-0 pointer-events-none'
                       : 'opacity-100',
@@ -893,9 +1009,9 @@ export default function Home() {
                 <Button
                   size="sm"
                   onClick={handleToggleView}
-                  disabled={viewPhase !== 'idle' || isPreparingJpg}
-                  // min-width + a consistent leading icon keep this button a
-                  // fixed size across both states, so toggling never resizes it.
+                  disabled={
+                    viewPhase !== 'idle' || isPreparingJpg || isGeneratingLabels
+                  }
                   className="gap-1.5 h-8 text-xs min-w-[8.5rem] justify-center"
                 >
                   {isPreparingJpg ? (
@@ -925,10 +1041,6 @@ export default function Home() {
               )}
             >
               {isJpgView &&
-              // Prefer the JPG matching the current label state, but fall back to
-              // the other cached JPG while the requested one is still generating.
-              // This prevents a momentary flash of the underlying grid when
-              // toggling labels on/off in JPG view.
               (showAlbumLabels
                 ? jpgImageCache.withLabels || jpgImageCache.withoutLabels
                 : jpgImageCache.withoutLabels || jpgImageCache.withLabels) ? (
@@ -939,8 +1051,8 @@ export default function Home() {
                       : jpgImageCache.withoutLabels || jpgImageCache.withLabels
                   }
                   alt="Album Grid JPG"
-                  width={1800}
-                  height={1800}
+                  width={jpgDimensions.width}
+                  height={jpgDimensions.height}
                   className="w-full h-auto rounded shadow-lg"
                   priority
                 />
@@ -949,27 +1061,30 @@ export default function Home() {
                   data-testid="album-grid-container"
                   className={`grid gap-0.5 ${isGridUpdating ? 'grid-fade-out-active' : ''}`}
                   style={{
-                    gridTemplateColumns: `repeat(${Math.round(Math.sqrt(albums.length))}, minmax(0, 1fr))`,
+                    gridTemplateColumns: `repeat(${gridCols}, minmax(0, 1fr))`,
                     backgroundColor: 'var(--color-divider)',
                   }}
                 >
                   {albums.map((album, index) => {
-                    const currentSpotifyUrl = album.mbid
-                      ? spotifyLinks[album.mbid]
+                    const spotifyKey = albumSpotifyKey(album);
+                    const rawSpotifyUrl = getOwnRecordValue(
+                      spotifyLinks,
+                      spotifyKey
+                    );
+                    const currentSpotifyUrl = isValidSpotifyUrl(rawSpotifyUrl)
+                      ? rawSpotifyUrl
                       : null;
-                    // The cue is shown exactly when there's a link to show, so it
-                    // needs no state of its own.
                     const showCue = !!currentSpotifyUrl;
+
                     return (
                       <div
-                        key={album.mbid || index}
+                        key={`${album.mbid || album.name}-${index}`}
                         className="album-grid-cell flex flex-col bg-background"
                       >
                         <div className="aspect-square relative group album-hover-container overflow-hidden">
-                          <Image
-                            src={album.imageUrl || '/placeholder-album.svg'}
+                          <AlbumCoverImage
+                            src={album.imageUrl}
                             alt={`${album.name} by ${album.artist.name}`}
-                            fill
                             className={`object-cover ${currentSpotifyUrl ? 'group-hover:opacity-70' : ''} ${fadeInStates[index] ? 'image-fade-enter-active' : 'image-fade-enter'}`}
                             sizes="(max-width: 768px) 50vw, 300px"
                             onLoad={() => handleImageLoad(index)}
@@ -991,7 +1106,7 @@ export default function Home() {
                               target="_blank"
                               rel="noopener noreferrer"
                               onClick={() =>
-                                trackEvent('spotify_link_click', { username })
+                                trackEvent('spotify_link_click', {})
                               }
                               className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity duration-300"
                             >
@@ -1007,25 +1122,36 @@ export default function Home() {
                         </div>
                         <div className="pt-1.5 pb-1 min-w-0">
                           <p className="text-[11px] font-semibold truncate leading-tight">
-                            <a
-                              href={`https://musicbrainz.org/release/${album.mbid}`}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                            >
-                              {album.name}
-                            </a>
+                            {isValidMbid(album.mbid) ? (
+                              <a
+                                href={`https://musicbrainz.org/${album.mbidType === 'release-group' ? 'release-group' : 'release'}/${album.mbid}`}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="hover:underline"
+                              >
+                                {album.name}
+                              </a>
+                            ) : (
+                              album.name
+                            )}
                           </p>
                           <p className="text-[11px] text-muted-foreground truncate leading-tight">
-                            <a
-                              href={`https://musicbrainz.org/artist/${album.artist.mbid}`}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                            >
-                              {album.artist.name}
-                            </a>
+                            {isValidMbid(album.artist.mbid) ? (
+                              <a
+                                href={`https://musicbrainz.org/artist/${album.artist.mbid}`}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="hover:underline"
+                              >
+                                {album.artist.name}
+                              </a>
+                            ) : (
+                              album.artist.name
+                            )}
                           </p>
                           <p className="text-[11px] text-muted-foreground/60 leading-tight">
-                            {album.playcount.toLocaleString()} plays
+                            {(Number(album.playcount) || 0).toLocaleString()}{' '}
+                            plays
                           </p>
                         </div>
                       </div>

@@ -6,7 +6,7 @@
     "dev": "NODE_OPTIONS='--no-deprecation' next dev",
     "build": "NODE_OPTIONS='--no-deprecation' next build",
     "start": "NODE_OPTIONS='--no-deprecation' next start",
-    "lint": "next lint",
+    "lint": "next lint --dir app --dir lib --dir components --dir utils --dir e2e",
     "lint:fix": "eslint . --fix",
     "format": "prettier --write .",
     "prepare": "husky",

@@ -1,9 +1,12 @@
 import { ImageResponse } from 'next/og';
 import { redis } from '@/lib/redis';
+import { fetchSafeOgImageDataUrl } from '@/lib/ogImageFetch';
+import { isValidShareId } from '@/lib/validation';
+import { NO_STORE } from '@/lib/config';
 import type { SharedGridData } from '@/lib/types';
 
 export const runtime = 'nodejs';
-export const alt = 'LastFM Album Grid';
+export const alt = 'ListenBrainz Album Grid';
 export const size = { width: 1200, height: 630 };
 export const contentType = 'image/png';
 
@@ -20,13 +23,21 @@ const PERIOD_LABELS: Record<string, string> = {
   overall: 'Overall',
 };
 
-async function getSharedGrid(id: string): Promise<SharedGridData | null> {
+type SharedGridLookup =
+  | { status: 'ok'; data: SharedGridData }
+  | { status: 'not_found' }
+  | { status: 'error' };
+
+async function getSharedGrid(id: string): Promise<SharedGridLookup> {
+  if (!isValidShareId(id)) {
+    return { status: 'not_found' };
+  }
   try {
     const result = await redis.get(`share:${id}`);
-    if (!result) return null;
-    return JSON.parse(result) as SharedGridData;
+    if (!result) return { status: 'not_found' };
+    return { status: 'ok', data: JSON.parse(result) as SharedGridData };
   } catch {
-    return null;
+    return { status: 'error' };
   }
 }
 
@@ -36,10 +47,17 @@ export default async function Image({
   params: Promise<{ id: string }>;
 }) {
   const { id } = await params;
-  const data = await getSharedGrid(id);
+  const lookup = await getSharedGrid(id);
 
-  // Fallback: branded static image when share not found
-  if (!data) {
+  if (lookup.status === 'error') {
+    return new Response('Service Unavailable', {
+      status: 503,
+      headers: NO_STORE,
+    });
+  }
+
+  // Fallback: branded static image when share not found (short TTL, non-immutable).
+  if (lookup.status === 'not_found') {
     return new ImageResponse(
       (
         <div
@@ -55,7 +73,7 @@ export default async function Image({
           }}
         >
           <div style={{ fontSize: 56, fontWeight: 700, color: '#ffffff' }}>
-            LastFM Album Collage
+            ListenBrainz Album Collage
           </div>
           <div style={{ fontSize: 28, color: '#aaaaaa', marginTop: 16 }}>
             Generate an image of your top albums
@@ -74,28 +92,30 @@ export default async function Image({
           </div>
         </div>
       ),
-      { ...size }
+      {
+        ...size,
+        headers: {
+          'Cache-Control': 'public, max-age=60',
+          'Vercel-CDN-Cache-Control': 'max-age=60',
+        },
+      }
     );
   }
 
+  const data = lookup.data;
   const periodLabel = PERIOD_LABELS[data.period] ?? data.period;
   const albums = data.albums.slice(0, 9);
 
-  // Fetch album images as base64 to embed in ImageResponse
+  // Fetch album images safely (allowlist + redirect check + MIME + 2MB cap)
   const imageUrls = await Promise.all(
-    albums.map(async (album) => {
-      if (!album.imageUrl) return null;
-      try {
-        const res = await fetch(album.imageUrl);
-        if (!res.ok) return null;
-        const buf = await res.arrayBuffer();
-        const base64 = Buffer.from(buf).toString('base64');
-        const mime = res.headers.get('content-type') || 'image/jpeg';
-        return `data:${mime};base64,${base64}`;
-      } catch {
-        return null;
-      }
-    })
+    albums.map((album) =>
+      album.imageUrl
+        ? fetchSafeOgImageDataUrl(album.imageUrl)
+        : Promise.resolve(null)
+    )
+  );
+  const hadImageFailure = albums.some(
+    (album, i) => Boolean(album.imageUrl) && !imageUrls[i]
   );
 
   // 3x3 grid of album arts, each 210x210, in a 630x630 block
@@ -171,7 +191,7 @@ export default async function Image({
               textTransform: 'uppercase',
             }}
           >
-            LastFM Album Collage
+            ListenBrainz Album Collage
           </div>
           <div
             style={{
@@ -181,7 +201,7 @@ export default async function Image({
               lineHeight: 1.2,
             }}
           >
-            {data.username}&apos;s album grid
+            {`${data.username}'s album grid`}
           </div>
           <div
             style={{
@@ -210,7 +230,7 @@ export default async function Image({
                   textOverflow: 'ellipsis',
                 }}
               >
-                {album.name} — {album.artist.name}
+                {`${album.name} — ${album.artist.name}`}
               </div>
             ))}
           </div>
@@ -243,6 +263,17 @@ export default async function Image({
         </div>
       </div>
     ),
-    { ...size }
+    {
+      ...size,
+      headers: hadImageFailure
+        ? {
+            'Cache-Control': 'public, max-age=300',
+            'Vercel-CDN-Cache-Control': 'max-age=300',
+          }
+        : {
+            'Cache-Control': 'public, max-age=31536000, immutable',
+            'Vercel-CDN-Cache-Control': 'max-age=31536000',
+          },
+    }
   );
 }

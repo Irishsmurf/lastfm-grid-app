@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { redis } from '../../../../lib/redis';
+import { isValidShareId } from '../../../../lib/validation';
 import { SharedGridData } from '../../../../lib/types';
 import { logger } from '../../../../utils/logger';
 import { cacheHeaders, NO_STORE } from '../../../../lib/config';
@@ -10,15 +11,19 @@ interface Context {
   params: Promise<{ id: string }>;
 }
 
-export async function GET(
-  request: NextRequest,
-  context: Context // Changed signature to use new Context interface
-) {
-  const { id } = await context.params; // Await context.params
+export async function GET(request: NextRequest, context: Context) {
+  const { id } = await context.params;
 
   if (!id) {
     return NextResponse.json(
       { message: 'ID parameter is missing' },
+      { status: 400, headers: NO_STORE }
+    );
+  }
+
+  if (!isValidShareId(id)) {
+    return NextResponse.json(
+      { message: 'Invalid share ID' },
       { status: 400, headers: NO_STORE }
     );
   }

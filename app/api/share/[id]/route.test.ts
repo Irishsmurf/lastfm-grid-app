@@ -82,12 +82,18 @@ describe('GET /api/share/[id]', () => {
     expect(redis.get).toHaveBeenCalledWith(`share:${mockId}`);
   });
 
-  it('should return 400 if ID parameter is missing', async () => {
+  it('should return 400 if ID parameter is missing or invalid', async () => {
     const response = await GET({} as any, makeContext(''));
     const body = await response.json();
 
     expect(response.status).toBe(400);
     expect(body).toEqual({ message: 'ID parameter is missing' });
+    expect(redis.get).not.toHaveBeenCalled();
+
+    const invalidRes = await GET({} as any, makeContext('../../etc/passwd'));
+    const invalidBody = await invalidRes.json();
+    expect(invalidRes.status).toBe(400);
+    expect(invalidBody).toEqual({ message: 'Invalid share ID' });
     expect(redis.get).not.toHaveBeenCalled();
   });
 });

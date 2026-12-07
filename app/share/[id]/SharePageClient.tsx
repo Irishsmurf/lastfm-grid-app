@@ -1,9 +1,17 @@
 'use client';
 
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import Image from 'next/image';
 import Link from 'next/link';
 import { Button } from '@/components/ui/button';
+import { AlbumCoverImage } from '@/components/album-cover-image';
+import { copyToClipboard } from '@/lib/clipboard';
+import {
+  albumSpotifyKey,
+  getOwnRecordValue,
+  isValidMbid,
+  isValidSpotifyUrl,
+} from '@/lib/validation';
 import { Share2, Check } from 'lucide-react';
 import type { SharedGridData, MinimizedAlbum } from '@/lib/types';
 
@@ -13,46 +21,123 @@ interface SpotifyLinks {
 
 interface SharePageClientProps {
   /**
-   * Resolved server-side. The page component already reads this record to build
-   * its metadata, so re-fetching it from the browser cost an extra Redis read, an
-   * HTTP round trip, and a skeleton flash before the grid could appear.
+   * Resolved server-side so the initial HTML arrives complete without a client
+   * round-trip for the share record.
    */
   sharedData: SharedGridData;
-  /** Spotify links resolved server-side, keyed by album mbid. */
+  /** Spotify links resolved server-side, keyed by albumSpotifyKey(album). */
   spotifyLinks: SpotifyLinks;
+  /** False only if SSR hit its resolution deadline; triggers bounded client fallback. */
+  spotifyComplete?: boolean;
   /** Human-readable period label (e.g. "Last 3 Months"), resolved server-side. */
   periodLabel: string;
 }
 
+const SPOTIFY_FALLBACK_CONCURRENCY = 4;
+
 export default function SharePageClient({
   sharedData,
-  spotifyLinks,
+  spotifyLinks: initialSpotifyLinks,
+  spotifyComplete = true,
   periodLabel,
 }: SharePageClientProps) {
   const [linkCopied, setLinkCopied] = useState(false);
-
-  const handleCopyLink = () => {
-    navigator.clipboard
-      .writeText(window.location.href)
-      .then(() => {
-        setLinkCopied(true);
-        setTimeout(() => setLinkCopied(false), 2000);
-      })
-      .catch((err) => {
-        console.error('Failed to copy share link', err);
-      });
-  };
-
-  const formattedDate = new Date(sharedData.createdAt).toLocaleDateString(
-    undefined,
-    {
+  const [copyError, setCopyError] = useState('');
+  const [spotifyLinks, setSpotifyLinks] =
+    useState<SpotifyLinks>(initialSpotifyLinks);
+  const [formattedDate, setFormattedDate] = useState(() =>
+    new Date(sharedData.createdAt).toLocaleDateString('en-US', {
       year: 'numeric',
       month: 'long',
       day: 'numeric',
       hour: '2-digit',
       minute: '2-digit',
-    }
+      timeZone: 'UTC',
+    })
   );
+
+  useEffect(() => {
+    setFormattedDate(
+      new Date(sharedData.createdAt).toLocaleDateString(undefined, {
+        year: 'numeric',
+        month: 'long',
+        day: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+      })
+    );
+  }, [sharedData.createdAt]);
+
+  useEffect(() => {
+    if (spotifyComplete) return;
+
+    const unresolved = sharedData.albums.filter((album) => {
+      if (!album.name?.trim() || !album.artist?.name?.trim()) return false;
+      const key = albumSpotifyKey(album);
+      return getOwnRecordValue(spotifyLinks, key) === undefined;
+    });
+    if (unresolved.length === 0) return;
+
+    let cancelled = false;
+    const controller = new AbortController();
+    let idx = 0;
+    const resolved: Record<string, string | null> = {};
+
+    const worker = async () => {
+      while (idx < unresolved.length) {
+        if (cancelled || controller.signal.aborted) return;
+        const album = unresolved[idx++];
+        const key = albumSpotifyKey(album);
+        try {
+          const response = await fetch(
+            `/api/spotify-link?albumName=${encodeURIComponent(album.name)}&artistName=${encodeURIComponent(album.artist.name)}`,
+            { signal: controller.signal }
+          );
+          if (!response.ok) {
+            resolved[key] = null;
+            continue;
+          }
+          const data = await response.json();
+          resolved[key] = isValidSpotifyUrl(data?.spotifyUrl)
+            ? data.spotifyUrl
+            : null;
+        } catch {
+          resolved[key] = null;
+        }
+      }
+    };
+
+    Promise.all(
+      Array.from(
+        { length: Math.min(SPOTIFY_FALLBACK_CONCURRENCY, unresolved.length) },
+        worker
+      )
+    ).then(() => {
+      if (cancelled) return;
+      setSpotifyLinks((prev) => ({ ...prev, ...resolved }));
+    });
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [spotifyComplete, sharedData.albums]);
+
+  const handleCopyLink = async () => {
+    setCopyError('');
+    const ok = await copyToClipboard(window.location.href);
+    if (ok) {
+      setLinkCopied(true);
+      setTimeout(() => setLinkCopied(false), 2000);
+    } else {
+      setCopyError(`Copy failed. Share URL: ${window.location.href}`);
+    }
+  };
+
+  const cols = Math.max(1, Math.ceil(Math.sqrt(sharedData.albums.length)));
+  const desktopVw = Math.round(100 / cols);
+  const mobileVw = Math.round(100 / Math.min(cols, 3));
 
   return (
     <div className="min-h-screen bg-background pb-16 px-4">
@@ -69,12 +154,14 @@ export default function SharePageClient({
           </h1>
           <span className="text-sm text-muted-foreground">
             {periodLabel} · {sharedData.albums.length} albums · Generated{' '}
-            {formattedDate}
+            <time dateTime={sharedData.createdAt} suppressHydrationWarning>
+              {formattedDate}
+            </time>
           </span>
         </div>
         <hr className="hr" />
 
-        <div className="flex justify-end mb-4">
+        <div className="flex flex-col items-end mb-4">
           <Button
             variant="outline"
             size="sm"
@@ -89,19 +176,34 @@ export default function SharePageClient({
             )}
             {linkCopied ? 'Copied!' : 'Copy link'}
           </Button>
+          {copyError && (
+            <p className="text-brand-red text-xs mt-2">{copyError}</p>
+          )}
         </div>
 
         {/* Album grid — tight mosaic, thin divider rules between tiles */}
         <div
-          className="grid grid-cols-2 sm:grid-cols-3 gap-0.5"
-          style={{ backgroundColor: 'var(--color-divider)' }}
+          data-testid="shared-album-grid"
+          className="grid gap-0.5"
+          style={{
+            gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))`,
+            backgroundColor: 'var(--color-divider)',
+          }}
         >
           {sharedData.albums.map((album: MinimizedAlbum, index) => {
-            const spotifyUrl = spotifyLinks[album.mbid] ?? null;
+            const spotifyKey = albumSpotifyKey(album);
+            const rawSpotifyUrl =
+              getOwnRecordValue(spotifyLinks, spotifyKey) ??
+              (album.mbid
+                ? getOwnRecordValue(spotifyLinks, album.mbid)
+                : undefined);
+            const spotifyUrl = isValidSpotifyUrl(rawSpotifyUrl)
+              ? rawSpotifyUrl
+              : null;
 
             return (
               <div
-                key={index}
+                key={`${album.mbid || album.name}-${index}`}
                 className="album-grid-cell flex flex-col bg-background"
               >
                 <div className="aspect-square relative group album-hover-container overflow-hidden">
@@ -116,15 +218,11 @@ export default function SharePageClient({
                       />
                     </div>
                   )}
-                  <Image
-                    src={album.imageUrl || '/placeholder-album.svg'}
+                  <AlbumCoverImage
+                    src={album.imageUrl}
                     alt={`${album.name} by ${album.artist.name}`}
-                    fill
-                    sizes="(max-width: 640px) 50vw, 33vw"
+                    sizes={`(max-width: 640px) ${mobileVw}vw, ${desktopVw}vw`}
                     className={`object-cover ${spotifyUrl ? 'group-hover:opacity-70' : ''}`}
-                    // Only the first tile is a plausible LCP candidate. Marking all
-                    // nine as priority made them compete with each other for
-                    // early bandwidth.
                     priority={index === 0}
                   />
                   {spotifyUrl && (
@@ -146,25 +244,35 @@ export default function SharePageClient({
                 </div>
                 <div className="pt-1.5 pb-1 min-w-0">
                   <p className="text-[11px] font-semibold truncate leading-tight">
-                    <a
-                      href={`https://musicbrainz.org/release/${album.mbid}`}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                    >
-                      {album.name}
-                    </a>
+                    {isValidMbid(album.mbid) ? (
+                      <a
+                        href={`https://musicbrainz.org/${album.mbidType === 'release-group' ? 'release-group' : 'release'}/${album.mbid}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="hover:underline"
+                      >
+                        {album.name}
+                      </a>
+                    ) : (
+                      album.name
+                    )}
                   </p>
                   <p className="text-[11px] text-muted-foreground truncate leading-tight">
-                    <a
-                      href={`https://musicbrainz.org/artist/${album.artist.mbid}`}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                    >
-                      {album.artist.name}
-                    </a>
+                    {isValidMbid(album.artist.mbid) ? (
+                      <a
+                        href={`https://musicbrainz.org/artist/${album.artist.mbid}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="hover:underline"
+                      >
+                        {album.artist.name}
+                      </a>
+                    ) : (
+                      album.artist.name
+                    )}
                   </p>
                   <p className="text-[10px] text-muted-foreground/60 leading-tight">
-                    {album.playcount.toLocaleString()} plays
+                    {(Number(album.playcount) || 0).toLocaleString()} plays
                   </p>
                 </div>
               </div>

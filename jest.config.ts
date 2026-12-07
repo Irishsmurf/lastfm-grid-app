@@ -20,6 +20,7 @@ const config: Config = {
     ],
   },
   transformIgnorePatterns: ['/node_modules/(?!lucide-react)/'],
+  testPathIgnorePatterns: ['/node_modules/', '<rootDir>/e2e/'],
   setupFilesAfterEnv: ['<rootDir>/jest.setup.ts'],
 };
 

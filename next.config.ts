@@ -1,17 +1,30 @@
 import type { NextConfig } from 'next';
 import withPWA from '@ducanh2912/next-pwa';
 
+const isDev = process.env.NODE_ENV === 'development';
+
+const contentSecurityPolicy = [
+  "default-src 'self'",
+  "base-uri 'self'",
+  "object-src 'none'",
+  "frame-ancestors 'self'",
+  "form-action 'self'",
+  `script-src 'self' 'unsafe-inline'${isDev ? " 'unsafe-eval'" : ''} https://www.googletagmanager.com https://va.vercel-scripts.com`,
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: blob: https://archive.org https://*.archive.org https://coverartarchive.org https://i.discogs.com https://i.scdn.co https://lastfm.freetls.fastly.net https://lastfm-img.freetls.fastly.net https://lastfm-img2.freetls.fastly.net https://www.google-analytics.com https://www.googletagmanager.com",
+  "font-src 'self' data:",
+  "connect-src 'self' https://www.google-analytics.com https://analytics.google.com https://region1.google-analytics.com https://*.googleapis.com https://firebase.googleapis.com https://firebaseremoteconfig.googleapis.com https://vitals.vercel-insights.com https://va.vercel-scripts.com https://archive.org https://*.archive.org https://coverartarchive.org",
+  "worker-src 'self'",
+  "manifest-src 'self'",
+].join('; ');
+
 const nextConfig: NextConfig = {
-  /* config options here */
   devIndicators: false,
   experimental: {
     optimizeCss: true,
-    // Rewrites barrel imports to deep ones so only the icons/components actually
-    // used are pulled into a chunk.
     optimizePackageImports: ['lucide-react', '@radix-ui/react-select'],
   },
   compiler: {
-    // console.error is kept so genuine failures still surface in production.
     removeConsole:
       process.env.NODE_ENV === 'production' ? { exclude: ['error'] } : false,
   },
@@ -29,22 +42,7 @@ const nextConfig: NextConfig = {
       },
       {
         protocol: 'https',
-        hostname: '*.freetls.fastly.net',
-        pathname: '/**',
-      },
-      {
-        protocol: 'https',
-        hostname: '*.cloudfront.net',
-        pathname: '/**',
-      },
-      {
-        protocol: 'https',
-        hostname: '*.akamaihd.net',
-        pathname: '/**',
-      },
-      {
-        protocol: 'https',
-        hostname: '*.last.fm',
+        hostname: 'lastfm-img2.freetls.fastly.net',
         pathname: '/**',
       },
       {
@@ -52,19 +50,41 @@ const nextConfig: NextConfig = {
         hostname: 'i.scdn.co',
         pathname: '/**',
       },
+      {
+        protocol: 'https',
+        hostname: 'archive.org',
+        pathname: '/**',
+      },
+      {
+        protocol: 'https',
+        hostname: '**.archive.org',
+        pathname: '/**',
+      },
+      {
+        protocol: 'https',
+        hostname: 'coverartarchive.org',
+        pathname: '/**',
+      },
+      {
+        protocol: 'https',
+        hostname: 'i.discogs.com',
+        pathname: '/**',
+      },
     ],
     // Album art dominates the bytes on this page; AVIF/WebP cut it substantially.
     formats: ['image/avif', 'image/webp'],
-    // Last.fm art URLs are content-addressed, so an optimized variant never goes
-    // stale. A long TTL avoids re-running (and re-billing) the same transform.
+    // Cover art URLs with content-addressed IDs rarely change; long TTL cuts repeated optimization.
     minimumCacheTTL: 31536000,
   },
   async headers() {
     return [
       {
-        // Apply these headers to all routes in your application.
         source: '/:path*',
         headers: [
+          {
+            key: 'Content-Security-Policy',
+            value: contentSecurityPolicy,
+          },
           {
             key: 'X-Content-Type-Options',
             value: 'nosniff',
@@ -75,11 +95,12 @@ const nextConfig: NextConfig = {
           },
           {
             key: 'Referrer-Policy',
-            value: 'origin-when-cross-origin',
+            value: 'strict-origin-when-cross-origin',
           },
           {
             key: 'Permissions-Policy',
-            value: 'microphone=(), geolocation=()',
+            value:
+              'camera=(), microphone=(), geolocation=(), payment=(), usb=(), browsing-topics=()',
           },
           {
             key: 'Strict-Transport-Security',

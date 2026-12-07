@@ -1,7 +1,7 @@
 {
-  "name": "Last.fm Grid App",
-  "short_name": "LFM Grid",
-  "description": "Display your Last.fm listening history in a grid.",
+  "name": "ListenBrainz Album Collage",
+  "short_name": "LB Grid",
+  "description": "Display your ListenBrainz listening history in an album art grid.",
   "icons": [
     {
       "src": "/icons/icon-192x192.png",
@@ -17,6 +17,6 @@
   "start_url": "/",
   "display": "standalone",
   "background_color": "#ffffff",
-  "theme_color": "#000000",
+  "theme_color": "#ec3013",
   "orientation": "portrait-primary"
 }

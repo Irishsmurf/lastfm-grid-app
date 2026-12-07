@@ -1,5 +1,6 @@
 import { handleCaching } from './cache';
 import { redis } from './redis';
+import { resetRedisCircuitForTesting } from './redisCircuit';
 import { logger } from '../utils/logger';
 
 jest.mock('./redis', () => ({
@@ -19,6 +20,7 @@ jest.mock('../utils/logger', () => ({
 describe('handleCaching', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    resetRedisCircuitForTesting();
   });
 
   it('returns cached data on cache hit', async () => {
@@ -251,6 +253,30 @@ describe('handleCaching', () => {
       expect(result).toEqual(transientResult);
       // Neither positively nor negatively cached — an upstream blip must not
       // stick around for the full TTL.
+      expect(redis.setex).not.toHaveBeenCalled();
+    });
+
+    it('short-circuits subsequent optional Redis reads via circuit breaker after a Redis failure', async () => {
+      (redis.get as jest.Mock).mockRejectedValueOnce(new Error('Redis down'));
+      const fetchFn = jest
+        .fn()
+        .mockResolvedValueOnce({ foo: 'first' })
+        .mockResolvedValueOnce({ foo: 'second' });
+
+      const first = await handleCaching({
+        cacheKey: 'cb-1',
+        fetchDataFunction: fetchFn,
+        cacheExpirySeconds: 60,
+      });
+      const second = await handleCaching({
+        cacheKey: 'cb-2',
+        fetchDataFunction: fetchFn,
+        cacheExpirySeconds: 60,
+      });
+
+      expect(first).toEqual({ foo: 'first' });
+      expect(second).toEqual({ foo: 'second' });
+      expect(redis.get).toHaveBeenCalledTimes(1);
       expect(redis.setex).not.toHaveBeenCalled();
     });
   });

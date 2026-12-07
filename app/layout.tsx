@@ -16,9 +16,10 @@ const archivo = Archivo({
   subsets: ['latin'],
 });
 
-const SITE_TITLE = 'LastFM Album Collage Generator · Create Your Music Grid';
+const SITE_TITLE =
+  'ListenBrainz Album Collage Generator · Create Your Music Grid';
 const SITE_DESCRIPTION =
-  'Turn your Last.fm listening history into a shareable 3×3 album art collage. Pick a time period, generate your grid, and share your music taste with friends.';
+  'Turn your ListenBrainz listening history into a shareable 3×3 album art collage. Pick a time period, generate your grid, and share your music taste with friends.';
 
 export const metadata: Metadata = {
   metadataBase: new URL('https://lastfm.paddez.com'),
@@ -34,7 +35,7 @@ export const metadata: Metadata = {
   },
   openGraph: {
     type: 'website',
-    siteName: 'LastFM Album Collage Generator',
+    siteName: 'ListenBrainz Album Collage Generator',
     title: SITE_TITLE,
     description: SITE_DESCRIPTION,
     url: 'https://lastfm.paddez.com',
@@ -55,10 +56,10 @@ export default function RootLayout({
   return (
     <html lang="en" suppressHydrationWarning>
       <head>
-        <meta name="application-name" content="LFM Grid" />
+        <meta name="application-name" content="LB Grid" />
         <meta name="apple-mobile-web-app-capable" content="yes" />
         <meta name="apple-mobile-web-app-status-bar-style" content="default" />
-        <meta name="apple-mobile-web-app-title" content="LFM Grid" />
+        <meta name="apple-mobile-web-app-title" content="LB Grid" />
         <meta name="format-detection" content="telephone=no" />
         <meta name="mobile-web-app-capable" content="yes" />
         <meta name="msapplication-config" content="/icons/browserconfig.xml" />
@@ -68,19 +69,22 @@ export default function RootLayout({
         <link rel="manifest" href="/manifest.json" />
       </head>
       <body className={`${archivo.variable} antialiased`}>
-        {/* Google tag (gtag.js) */}
-        <Script
-          strategy="afterInteractive"
-          src={`https://www.googletagmanager.com/gtag/js?id=${process.env.NEXT_PUBLIC_GA_MEASUREMENT_ID}`}
-        />
-        <Script id="gtag-init" strategy="afterInteractive">
-          {`
-            window.dataLayer = window.dataLayer || [];
-            function gtag(){dataLayer.push(arguments);}
-            gtag('js', new Date());
-            gtag('config', '${process.env.NEXT_PUBLIC_GA_MEASUREMENT_ID}');
-          `}
-        </Script>
+        {process.env.NEXT_PUBLIC_GA_MEASUREMENT_ID && (
+          <>
+            <Script
+              strategy="afterInteractive"
+              src={`https://www.googletagmanager.com/gtag/js?id=${process.env.NEXT_PUBLIC_GA_MEASUREMENT_ID}`}
+            />
+            <Script id="gtag-init" strategy="afterInteractive">
+              {`
+                window.dataLayer = window.dataLayer || [];
+                function gtag(){dataLayer.push(arguments);}
+                gtag('js', new Date());
+                gtag('config', '${process.env.NEXT_PUBLIC_GA_MEASUREMENT_ID}');
+              `}
+            </Script>
+          </>
+        )}
         <SiteNav />
         <RemoteConfigProvider>{children}</RemoteConfigProvider>
         <SpeedInsights />
@@ -102,8 +106,8 @@ export default function RootLayout({
             Support me on Ko-fi
           </a>
           <div className="copyright">
-            © {new Date().getFullYear()} LastFM Album Collage Generator. All
-            Rights Reserved.
+            © {new Date().getFullYear()} ListenBrainz Album Collage Generator.
+            All Rights Reserved.
           </div>
         </footer>
       </body>

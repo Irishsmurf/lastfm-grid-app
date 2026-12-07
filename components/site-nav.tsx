@@ -17,7 +17,10 @@ export function SiteNav() {
       className="flex items-center gap-4 px-4 py-3 border-b-2"
       style={{ borderColor: 'var(--color-divider)' }}
     >
-      <div className="flex items-center gap-2.5 mr-auto">
+      <Link
+        href="/"
+        className="flex items-center gap-2.5 mr-auto no-underline text-foreground"
+      >
         <div className="grid grid-cols-2 grid-rows-2 gap-0.5 w-5 h-5">
           <div className="bg-foreground" />
           <div className="bg-primary" />
@@ -25,9 +28,9 @@ export function SiteNav() {
           <div className="bg-foreground" />
         </div>
         <span className="font-archivo font-extrabold text-lg">
-          LastFM Album Collage
+          ListenBrainz Album Collage
         </span>
-      </div>
+      </Link>
       {NAV_LINKS.map(({ href, label }) => {
         const isActive = pathname === href;
         return (

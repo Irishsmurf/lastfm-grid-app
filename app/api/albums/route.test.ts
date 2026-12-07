@@ -1,7 +1,8 @@
 import { GET } from './route';
 import { redis } from '../../../lib/redis';
+import { resetRedisCircuitForTesting } from '../../../lib/redisCircuit';
+import { resetDiscogsStateForTesting } from '../../../lib/discogsService';
 import { MinimizedAlbum } from '../../../lib/minimizedLastfmService';
-import { nanoid } from 'nanoid';
 import { apiRequestCounter, apiRequestDuration } from '../../../lib/metrics';
 
 jest.mock('next/server', () => ({
@@ -30,10 +31,13 @@ jest.mock('../../../lib/redis', () => ({
   },
 }));
 
-// Spotify link resolution is exercised in lib/spotifyService.test.ts; here it just
-// needs to not reach the network.
+const mockResolveSpotifyLinks = jest.fn(async () => ({
+  links: {},
+  complete: true,
+}));
 jest.mock('../../../lib/spotifyService', () => ({
-  resolveSpotifyLinks: jest.fn(async () => ({ links: {}, complete: true })),
+  resolveSpotifyLinks: (...args: unknown[]) =>
+    (mockResolveSpotifyLinks as (...a: unknown[]) => unknown)(...args),
 }));
 
 jest.mock('../../../utils/logger', () => ({
@@ -47,374 +51,300 @@ jest.mock('../../../lib/metrics', () => ({
   spotifyLinkCount: { inc: jest.fn() },
 }));
 
-jest.mock('../../../lib/firebase', () => ({
-  getRemoteConfigValue: jest.fn((key: string) => ({
-    asNumber: () => {
-      if (key === 'lastfm_cache_expiry_seconds') return 3600;
-      if (key === 'not_found_cache_expiry_seconds') return 600;
-      return 0;
-    },
-    asString: () => '',
-    asBoolean: () => false,
-  })),
-  defaultRemoteConfig: {},
-  remoteConfig: null,
-}));
-
-jest.mock('nanoid');
-
 const mockFetch = jest.fn();
 global.fetch = mockFetch;
 
-const createMockRequest = (username: string, period: string, limit = 9) => {
-  const url = `http://localhost:3000/api/albums?username=${username}&period=${period}&limit=${limit}`;
+const RELEASE_MBID = '1f7751cb-a4d2-43d8-acfb-22bb0ab629a9';
+const RG_MBID = '98e51301-f705-4c6d-a11e-07fa8874c483';
+const ARTIST_MBID = 'e1194e66-e4f0-4351-9d26-ac95df530d0c';
+
+const createMockRequest = (username: string, period: string, limit = '9') => {
+  const url = `http://localhost:3000/api/albums?username=${encodeURIComponent(username)}&period=${encodeURIComponent(period)}&limit=${encodeURIComponent(limit)}`;
   return new Request(url) as any;
 };
 
 describe('GET /api/albums', () => {
   let mockEnd: jest.Mock;
+  const originalDiscogsToken = process.env.DISCOGS_API_TOKEN;
 
   beforeEach(() => {
     jest.clearAllMocks();
-    process.env.LASTFM_BASE_URL = 'https://ws.audioscrobbler.com/2.0/';
-    process.env.LASTFM_API_KEY = 'testapikey';
+    resetRedisCircuitForTesting();
+    resetDiscogsStateForTesting();
+    mockResolveSpotifyLinks.mockResolvedValue({ links: {}, complete: true });
+    delete process.env.DISCOGS_API_TOKEN;
+    delete process.env.LISTENBRAINZ_TOKEN;
+    delete process.env.LISTENBRAINZ;
+    delete process.env.LISTENBRAINZ_BASE_URL;
 
     mockEnd = jest.fn();
     (apiRequestDuration.startTimer as jest.Mock).mockReturnValue(mockEnd);
   });
 
-  it('should return cached album data when available', async () => {
-    const mockUsername = 'testuser';
-    const mockPeriod = '7day';
+  afterAll(() => {
+    if (originalDiscogsToken === undefined) {
+      delete process.env.DISCOGS_API_TOKEN;
+    } else {
+      process.env.DISCOGS_API_TOKEN = originalDiscogsToken;
+    }
+  });
+
+  it('trims and lowercases username in Redis cache key and returns cached data', async () => {
     const mockCachedData: MinimizedAlbum[] = [
       {
         name: 'Test Album',
-        artist: { name: 'Test Artist', mbid: 'artist-mbid-cache' },
-        imageUrl: 'cached.jpg',
-        mbid: 'album-mbid-cache',
+        artist: { name: 'Test Artist', mbid: ARTIST_MBID },
+        imageUrl: 'https://archive.org/download/mbid-1/cover.jpg',
+        mbid: RG_MBID,
+        mbidType: 'release-group',
         playcount: 10,
       },
     ];
-    (redis.get as jest.Mock).mockResolvedValue(JSON.stringify(mockCachedData));
-    (nanoid as jest.Mock).mockReturnValue('share-id-cache');
-    (redis.set as jest.Mock).mockResolvedValue('OK');
+    (redis.get as jest.Mock)
+      .mockResolvedValueOnce(null) // user-not-found key
+      .mockResolvedValueOnce(JSON.stringify(mockCachedData));
 
-    const req = createMockRequest(mockUsername, mockPeriod);
+    const req = createMockRequest('  TestUser ', '7day');
     const response = await GET(req);
     const data = await response.json();
 
     expect(redis.get).toHaveBeenCalledWith(
-      `lastfm:albums:${mockUsername}:${mockPeriod}:9:minimized`
+      'listenbrainz:albums:testuser:7day:9:minimized'
     );
     expect(mockFetch).not.toHaveBeenCalled();
     expect(response.status).toBe(200);
     expect(data.albums).toEqual(mockCachedData);
   });
 
-  it('should fetch from Last.fm on cache miss, cache result, and save shared grid', async () => {
+  it('should fetch from ListenBrainz on cache miss and cache the transformed result', async () => {
     const mockUsername = 'testuser';
     const mockPeriod = '1month';
-    const mockLastFmData = {
-      topalbums: {
-        album: [
+    const mockListenBrainzData = {
+      payload: {
+        release_groups: [
           {
-            name: 'Fetched Album',
-            artist: { name: 'Test Artist', mbid: 'artist-mbid-fetch', url: '' },
-            image: [
-              { '#text': '', size: 'small' },
-              { '#text': '', size: 'medium' },
-              { '#text': '', size: 'large' },
-              { '#text': 'extralarge.jpg', size: 'extralarge' },
-            ],
-            mbid: 'album-mbid-fetch',
-            playcount: '120',
-            url: '',
+            artist_mbids: [ARTIST_MBID],
+            artist_name: 'Test Artist',
+            caa_id: 12345,
+            caa_release_mbid: RELEASE_MBID,
+            listen_count: 120,
+            release_group_mbid: RG_MBID,
+            release_group_name: 'Fetched Album',
           },
         ],
-        '@attr': {
-          user: mockUsername,
-          totalPages: '1',
-          page: '1',
-          perPage: '9',
-          total: '1',
-        },
       },
     };
 
     const expectedAlbums: MinimizedAlbum[] = [
       {
         name: 'Fetched Album',
-        artist: { name: 'Test Artist', mbid: 'artist-mbid-fetch' },
-        imageUrl: 'extralarge.jpg',
-        mbid: 'album-mbid-fetch',
+        artist: { name: 'Test Artist', mbid: ARTIST_MBID },
+        imageUrl: `https://archive.org/download/mbid-${RELEASE_MBID}/mbid-${RELEASE_MBID}-12345_thumb500.jpg`,
+        mbid: RG_MBID,
+        mbidType: 'release-group',
         playcount: 120,
       },
     ];
 
-    const mockSharedId = 'mock-nanoid';
-    (nanoid as jest.Mock).mockReturnValue(mockSharedId);
     (redis.get as jest.Mock).mockResolvedValue(null);
     (redis.setex as jest.Mock).mockResolvedValue('OK');
-    (redis.set as jest.Mock).mockResolvedValue('OK');
     mockFetch.mockResolvedValue({
       ok: true,
-      json: jest.fn().mockResolvedValue(mockLastFmData),
+      status: 200,
+      json: jest.fn().mockResolvedValue(mockListenBrainzData),
     });
 
     const req = createMockRequest(mockUsername, mockPeriod);
     const response = await GET(req);
     const responseBody = await response.json();
 
-    expect(redis.get).toHaveBeenCalledWith(
-      `lastfm:albums:${mockUsername}:${mockPeriod}:9:minimized`
-    );
     expect(redis.setex).toHaveBeenCalledWith(
-      `lastfm:albums:${mockUsername}:${mockPeriod}:9:minimized`,
+      `listenbrainz:albums:${mockUsername}:${mockPeriod}:9:minimized`,
       3600,
       JSON.stringify(expectedAlbums)
     );
-    // Share records are created by POST /api/share, never on this read path —
-    // this is what keeps the response identical for identical inputs, and so
-    // cacheable at the CDN.
     expect(redis.set).not.toHaveBeenCalled();
     expect(response.status).toBe(200);
     expect(responseBody.albums).toEqual(expectedAlbums);
-    expect(responseBody.sharedId).toBeUndefined();
     expect(response.headers.get('Vercel-CDN-Cache-Control')).toContain(
       'max-age=3600'
     );
   });
 
-  it('should return empty albums and still generate a shared grid when Last.fm returns none', async () => {
-    const mockUsername = 'testuser';
-    const mockPeriod = '3month';
-    const emptyLastFmData = {
-      topalbums: {
-        album: [],
-        '@attr': {
-          user: mockUsername,
-          totalPages: '0',
-          page: '1',
-          perPage: '9',
-          total: '0',
-        },
-      },
-    };
+  it('enriches albums missing CAA artwork via Discogs outside handleCaching and uses short TTL if incomplete', async () => {
+    process.env.DISCOGS_API_TOKEN = 'test-discogs-token';
 
-    const mockSharedId = 'empty-album-nanoid';
-    (nanoid as jest.Mock).mockReturnValue(mockSharedId);
     (redis.get as jest.Mock).mockResolvedValue(null);
+    (redis.mget as jest.Mock).mockResolvedValue([null]);
     (redis.setex as jest.Mock).mockResolvedValue('OK');
-    (redis.set as jest.Mock).mockResolvedValue('OK');
-    mockFetch.mockResolvedValue({
-      ok: true,
-      json: jest.fn().mockResolvedValue(emptyLastFmData),
-    });
 
-    const req = createMockRequest(mockUsername, mockPeriod);
-    const response = await GET(req);
+    mockFetch
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          payload: {
+            release_groups: [
+              {
+                artist_mbids: [],
+                artist_name: 'Hitsujibungaku',
+                caa_id: null,
+                caa_release_mbid: null,
+                listen_count: 200,
+                release_group_mbid: RG_MBID,
+                release_group_name: 'Sample Album',
+              },
+            ],
+          },
+        }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          results: [
+            {
+              title: 'Hitsujibungaku - Sample Album',
+              cover_image: 'https://i.discogs.com/fallback.jpg',
+            },
+          ],
+        }),
+      });
+
+    const response = await GET(createMockRequest('testuser', '1month'));
     const responseBody = await response.json();
 
-    expect(redis.setex).toHaveBeenCalledWith(
-      `lastfm:albums:${mockUsername}:${mockPeriod}:9:minimized`,
-      600,
-      'NOT_FOUND_PLACEHOLDER'
-    );
     expect(response.status).toBe(200);
-    expect(responseBody.albums).toEqual([]);
-    expect(responseBody.sharedId).toBeUndefined();
-    // Empty results get a short edge TTL so a brand-new user isn't stuck with an
-    // empty grid cached at the edge for an hour.
+    expect(responseBody.albums).toEqual([
+      {
+        name: 'Sample Album',
+        artist: { name: 'Hitsujibungaku', mbid: '' },
+        imageUrl: 'https://i.discogs.com/fallback.jpg',
+        mbid: RG_MBID,
+        mbidType: 'release-group',
+        playcount: 200,
+      },
+    ]);
+    // Base ListenBrainz entry cached without Discogs imageUrl baked into the albums key:
+    expect(redis.setex).toHaveBeenCalledWith(
+      'listenbrainz:albums:testuser:1month:9:minimized',
+      3600,
+      expect.stringContaining('"imageUrl":""')
+    );
+
+    // Incomplete Spotify/Discogs sets short edge TTL max-age=30
+    mockResolveSpotifyLinks.mockResolvedValueOnce({
+      links: {},
+      complete: false,
+    });
+    const partialRes = await GET(createMockRequest('testuser', '1month'));
+    expect(partialRes.headers.get('Vercel-CDN-Cache-Control')).toContain(
+      'max-age=30'
+    );
+  });
+
+  it('should return 200 with reason stats_unavailable when ListenBrainz returns 204', async () => {
+    (redis.get as jest.Mock).mockResolvedValue(null);
+    (redis.setex as jest.Mock).mockResolvedValue('OK');
+    mockFetch.mockResolvedValue({
+      ok: true,
+      status: 204,
+      json: jest.fn(),
+    });
+
+    const response = await GET(createMockRequest('testuser', '3month'));
+    const responseBody = await response.json();
+
+    expect(response.status).toBe(200);
+    expect(responseBody).toEqual({
+      albums: [],
+      spotify: {},
+      reason: 'stats_unavailable',
+    });
     expect(response.headers.get('Vercel-CDN-Cache-Control')).toContain(
       'max-age=600'
     );
   });
 
-  it('serves a cache hit without any Redis writes', async () => {
-    const mockUsername = 'cached-user';
-    const mockPeriod = '1month';
-    const cachedAlbums: MinimizedAlbum[] = [
-      {
-        name: 'Cached Album',
-        artist: { name: 'Cached Artist', mbid: 'cached-artist-mbid' },
-        imageUrl: 'cached.jpg',
-        mbid: 'cached-mbid',
-        playcount: 42,
-      },
-    ];
-
-    (redis.get as jest.Mock).mockResolvedValue(JSON.stringify(cachedAlbums));
-
-    const req = createMockRequest(mockUsername, mockPeriod);
-    const response = await GET(req);
-    const responseBody = await response.json();
-
-    // The whole point of the change: a cache hit is one Redis GET and nothing
-    // else. It used to also mint a nanoid and SET a permanent share:* key on
-    // every single request, which grew Redis with traffic rather than with
-    // actual shares.
-    expect(redis.set).not.toHaveBeenCalled();
-    expect(redis.setex).not.toHaveBeenCalled();
-    expect(mockFetch).not.toHaveBeenCalled();
-    expect(response.status).toBe(200);
-    expect(responseBody.albums).toEqual(cachedAlbums);
-  });
-
-  it('uses a longer cache lifetime for slow-moving periods', async () => {
-    const mockUsername = 'overall-user';
-    const mockPeriod = 'overall';
-
+  it('negative-caches 404 unknown ListenBrainz users and serves CDN max-age=60', async () => {
     (redis.get as jest.Mock).mockResolvedValue(null);
     (redis.setex as jest.Mock).mockResolvedValue('OK');
-    mockFetch.mockResolvedValue({
-      ok: true,
-      json: jest.fn().mockResolvedValue({
-        topalbums: {
-          album: [
-            {
-              name: 'Overall Album',
-              artist: { name: 'Overall Artist', mbid: 'o-artist', url: '' },
-              image: [{ '#text': 'o.jpg', size: 'extralarge' }],
-              mbid: 'o-mbid',
-              playcount: '999',
-              url: '',
-            },
-          ],
-        },
-      }),
-    });
-
-    const response = await GET(createMockRequest(mockUsername, mockPeriod));
-
-    // 'overall' charts barely move, so they get 6h rather than 1h.
-    expect(redis.setex).toHaveBeenCalledWith(
-      `lastfm:albums:${mockUsername}:${mockPeriod}:9:minimized`,
-      21600,
-      expect.any(String)
-    );
-    expect(response.headers.get('Vercel-CDN-Cache-Control')).toContain(
-      'max-age=21600'
-    );
-  });
-
-  it('should return 500 when Last.fm fetch fails', async () => {
-    const mockUsername = 'testuser';
-    const mockPeriod = 'overall';
-    (redis.get as jest.Mock).mockResolvedValue(null);
     mockFetch.mockResolvedValue({
       ok: false,
       status: 404,
       statusText: 'Not Found',
-      text: jest.fn().mockResolvedValue('Not Found'),
+      body: { cancel: jest.fn().mockResolvedValue(undefined) },
     });
 
-    const req = createMockRequest(mockUsername, mockPeriod);
-    const response = await GET(req);
+    const response = await GET(createMockRequest('NonExistentUser', '1month'));
     const responseBody = await response.json();
 
-    expect(response.status).toBe(500);
-    expect(responseBody.message).toBe('Error fetching albums');
-  });
-
-  it('should call end() and increment counter on invalid limit', async () => {
-    const url =
-      'http://localhost:3000/api/albums?username=testuser&period=7day&limit=999';
-    const req = new Request(url) as any;
-    const response = await GET(req);
-
-    expect(response.status).toBe(400);
-    expect(mockEnd).toHaveBeenCalled();
-    expect(apiRequestCounter.inc).toHaveBeenCalledWith(
-      expect.objectContaining({ status_code: '400' })
+    expect(response.status).toBe(404);
+    expect(responseBody.message).toContain('ListenBrainz user not found');
+    expect(response.headers.get('Vercel-CDN-Cache-Control')).toContain(
+      'max-age=60'
     );
-  });
-
-  it('should call end() and increment counter on invalid username', async () => {
-    const url = 'http://localhost:3000/api/albums?username=x&period=7day';
-    const req = new Request(url) as any;
-    const response = await GET(req);
-
-    expect(response.status).toBe(400);
-    expect(mockEnd).toHaveBeenCalled();
-    expect(apiRequestCounter.inc).toHaveBeenCalledWith(
-      expect.objectContaining({ status_code: '400' })
+    expect(redis.setex).toHaveBeenCalledWith(
+      'listenbrainz:user-not-found:nonexistentuser',
+      120,
+      '1'
     );
+
+    // Subsequent hit returns 404 straight from Redis without hitting ListenBrainz
+    mockFetch.mockClear();
+    (redis.get as jest.Mock).mockResolvedValueOnce('1');
+    const cached404 = await GET(createMockRequest('NonExistentUser', '7day'));
+    expect(cached404.status).toBe(404);
+    expect(mockFetch).not.toHaveBeenCalled();
   });
 
-  it('should call end() and increment counter on invalid period', async () => {
-    const url =
-      'http://localhost:3000/api/albums?username=testuser&period=badperiod';
-    const req = new Request(url) as any;
-    const response = await GET(req);
-
-    expect(response.status).toBe(400);
-    expect(mockEnd).toHaveBeenCalled();
-    expect(apiRequestCounter.inc).toHaveBeenCalledWith(
-      expect.objectContaining({ status_code: '400' })
-    );
-  });
-
-  it('should call end() and increment counter on missing username/period', async () => {
-    const url = 'http://localhost:3000/api/albums';
-    const req = new Request(url) as any;
-    const response = await GET(req);
-
-    expect(response.status).toBe(400);
-    expect(mockEnd).toHaveBeenCalled();
-    expect(apiRequestCounter.inc).toHaveBeenCalledWith(
-      expect.objectContaining({ status_code: '400' })
-    );
-  });
-
-  it('should call end() and increment counter when Redis share save fails', async () => {
-    const mockLastFmData = {
-      topalbums: {
-        album: [
-          {
-            name: 'RF Album',
-            artist: { name: 'RF Artist', mbid: 'rf-artist-mbid', url: '' },
-            image: [{ '#text': 'rf.jpg', size: 'extralarge' }],
-            mbid: 'rf-mbid',
-            playcount: '150',
-            url: '',
-          },
-        ],
-      },
-    };
-
-    (nanoid as jest.Mock).mockReturnValue('redis-fail-nanoid');
+  it('returns 429 with Retry-After when ListenBrainz rate-limits', async () => {
     (redis.get as jest.Mock).mockResolvedValue(null);
-    (redis.setex as jest.Mock).mockResolvedValue('OK');
-    (redis.set as jest.Mock).mockRejectedValue(new Error('Redis SET failed'));
     mockFetch.mockResolvedValue({
-      ok: true,
-      json: jest.fn().mockResolvedValue(mockLastFmData),
+      ok: false,
+      status: 429,
+      headers: new Headers({ 'x-ratelimit-reset-in': '9' }),
+      body: { cancel: jest.fn().mockResolvedValue(undefined) },
     });
 
-    const req = createMockRequest('redis-fail-user', '1month');
-    const response = await GET(req);
+    const response = await GET(createMockRequest('testuser', '1month'));
+    expect(response.status).toBe(429);
+    expect(response.headers.get('Retry-After')).toBe('9');
+  });
 
-    expect(response.status).toBe(200);
+  it('rejects malformed limit strings like 9abc and traversal usernames like .. with 400', async () => {
+    const badLimit = await GET(createMockRequest('testuser', '7day', '9abc'));
+    expect(badLimit.status).toBe(400);
+
+    const traversal = await GET(createMockRequest('..', '7day', '9'));
+    expect(traversal.status).toBe(400);
+
+    const blank = await GET(createMockRequest('   ', '7day', '9'));
+    expect(blank.status).toBe(400);
+  });
+
+  it('should call end() and increment counter on invalid period and missing params', async () => {
+    const badPeriod = await GET(
+      createMockRequest('testuser', 'badperiod', '9')
+    );
+    expect(badPeriod.status).toBe(400);
     expect(mockEnd).toHaveBeenCalled();
     expect(apiRequestCounter.inc).toHaveBeenCalledWith(
-      expect.objectContaining({ status_code: '200' })
+      expect.objectContaining({ status_code: '400' })
     );
+
+    const missingReq = new Request('http://localhost:3000/api/albums') as any;
+    const missingRes = await GET(missingReq);
+    expect(missingRes.status).toBe(400);
   });
 
   it('should return 500 when a network error is thrown', async () => {
-    const mockUsername = 'testuser';
-    const mockPeriod = 'overall';
     (redis.get as jest.Mock).mockResolvedValue(null);
     mockFetch.mockRejectedValue(new Error('Network error'));
 
-    const req = createMockRequest(mockUsername, mockPeriod);
-    const response = await GET(req);
+    const response = await GET(createMockRequest('testuser', 'overall'));
     const responseBody = await response.json();
 
-    const shareRedisCall = (redis.set as jest.Mock).mock.calls.find((call) =>
-      call[0].startsWith('share:')
-    );
-    expect(shareRedisCall).toBeUndefined();
     expect(response.status).toBe(500);
     expect(responseBody.message).toBe('Error fetching albums');
   });

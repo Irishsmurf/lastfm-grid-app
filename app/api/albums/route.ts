@@ -1,11 +1,21 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getTopAlbums } from '@/lib/lastfmService'; // Keep LastFmTopAlbumsResponse if still needed for raw fetch
 import {
-  transformLastFmResponse,
-  MinimizedAlbum,
-} from '@/lib/minimizedLastfmService'; // Added
+  getTopReleaseGroups,
+  transformListenBrainzResponse,
+  ListenBrainzUserNotFoundError,
+  ListenBrainzRateLimitError,
+} from '@/lib/listenbrainzService';
+import type { MinimizedAlbum } from '@/lib/minimizedLastfmService';
+import { enrichMissingCoverArt } from '@/lib/discogsService';
 import { handleCaching } from '@/lib/cache';
 import { resolveSpotifyLinks } from '@/lib/spotifyService';
+import { redis } from '@/lib/redis';
+import {
+  isRedisCacheCircuitOpen,
+  recordRedisCacheFailure,
+  recordRedisCacheSuccess,
+} from '@/lib/redisCircuit';
+import { sanitizeUsername } from '@/lib/validation';
 import { logger } from '@/utils/logger';
 import {
   albumsTtlSeconds,
@@ -20,6 +30,17 @@ import {
 } from '@/lib/metrics';
 
 const CTX = 'AlbumsAPI';
+
+const VALID_LIMITS = new Set(['9', '16', '25']);
+const VALID_PERIODS = new Set([
+  'overall',
+  '7day',
+  '1month',
+  '3month',
+  '6month',
+  '12month',
+]);
+const USER_NOT_FOUND_TTL = 120;
 
 export async function GET(req: NextRequest) {
   const end = apiRequestDuration.startTimer({
@@ -42,16 +63,31 @@ export async function GET(req: NextRequest) {
   };
 
   const { searchParams } = new URL(req.url);
-  const username = searchParams.get('username');
+  const rawUsername = searchParams.get('username');
   const period = searchParams.get('period');
   const limitParam = searchParams.get('limit');
 
-  const validLimits = [9, 16, 25];
-  const limit = limitParam ? parseInt(limitParam, 10) : 9;
-
-  if (limitParam && !validLimits.includes(limit)) {
+  if (limitParam !== null && !VALID_LIMITS.has(limitParam)) {
     logger.warn(CTX, `Invalid limit: ${limitParam}`);
     return respond(400, { message: 'Invalid limit. Must be 9, 16, or 25.' });
+  }
+  const limit = limitParam !== null ? Number(limitParam) : 9;
+
+  if (!rawUsername || !period) {
+    logger.warn(CTX, 'Missing username or period in request');
+    return respond(400, { message: 'Username and period are required' });
+  }
+
+  const usernameResult = sanitizeUsername(rawUsername);
+  if (!usernameResult.ok) {
+    logger.warn(CTX, `Invalid username: ${rawUsername}`);
+    return respond(400, { message: usernameResult.message });
+  }
+  const username = usernameResult.username;
+
+  if (!VALID_PERIODS.has(period)) {
+    logger.warn(CTX, `Invalid period: ${period}`);
+    return respond(400, { message: 'Invalid period.' });
   }
 
   logger.info(
@@ -59,68 +95,55 @@ export async function GET(req: NextRequest) {
     `Received request for username: ${username}, period: ${period}, limit: ${limit}`
   );
 
-  if (username && (username.length < 2 || username.length > 50)) {
-    logger.warn(CTX, `Invalid username: ${username}`);
-    return respond(400, {
-      message: 'Invalid username. Must be between 2 and 50 characters.',
-    });
-  }
-
-  const validPeriods = [
-    'overall',
-    '7day',
-    '1month',
-    '3month',
-    '6month',
-    '12month',
-  ];
-  if (period && !validPeriods.includes(period)) {
-    logger.warn(CTX, `Invalid period: ${period}`);
-    return respond(400, { message: 'Invalid period.' });
-  }
-
-  logger.info(
-    CTX,
-    `Username and period passed initial validation for username: ${username}, period: ${period}`
-  );
-
-  if (!username || !period) {
-    logger.warn(CTX, 'Missing username or period in request');
-    return respond(400, { message: 'Username and period are required' });
-  }
-
-  // Encode username and period for cache key security
-  const encodedUsername = encodeURIComponent(username);
+  const normalizedUsername = username.toLowerCase();
+  const encodedUsername = encodeURIComponent(normalizedUsername);
   const encodedPeriod = encodeURIComponent(period);
-  const cacheKey = `lastfm:albums:${encodedUsername}:${encodedPeriod}:${limit}:minimized`;
+  const cacheKey = `listenbrainz:albums:${encodedUsername}:${encodedPeriod}:${limit}:minimized`;
+  const userNotFoundKey = `listenbrainz:user-not-found:${encodedUsername}`;
 
-  // Cache lifetimes are plain constants — see lib/config.ts for why these are no
-  // longer read from Remote Config.
   const cacheExpirySeconds = albumsTtlSeconds(period);
   const notFoundCacheExpirySeconds = ALBUMS_NOT_FOUND_TTL;
 
+  if (!isRedisCacheCircuitOpen()) {
+    try {
+      const userNotFoundCached = await redis.get(userNotFoundKey);
+      recordRedisCacheSuccess();
+      if (userNotFoundCached === '1') {
+        logger.info(CTX, `Negative cache hit for unknown user: ${username}`);
+        return respond(
+          404,
+          {
+            message:
+              'ListenBrainz user not found. Please check the username and try again.',
+          },
+          cacheHeaders({ cdn: 60, browser: 0 })
+        );
+      }
+    } catch (error) {
+      recordRedisCacheFailure();
+      logger.warn(
+        CTX,
+        `User-not-found cache read failed: ${error instanceof Error ? error.message : String(error)}`
+      );
+    }
+  }
+
   const isResultNotFound = (data: MinimizedAlbum[]): boolean => {
-    // Updated type and logic
     return !data || data.length === 0;
   };
 
-  const notFoundReturnValue: MinimizedAlbum[] = []; // Updated
+  const notFoundReturnValue: MinimizedAlbum[] = [];
 
   const fetchDataFunction = async (): Promise<MinimizedAlbum[]> => {
-    // Updated return type
     logger.info(
       CTX,
-      `Fetching fresh data from Last.fm for ${username}, period: ${period}`
+      `Fetching fresh data from ListenBrainz for ${username}, period: ${period}`
     );
-    // The getTopAlbums function itself handles Last.fm API errors (like invalid user)
-    // and should return a structure that isNotFound can evaluate.
-    // Default limit is 9 in getTopAlbums, can be passed if made dynamic here.
-    const rawTopAlbums = await getTopAlbums(username, period, limit);
-    return transformLastFmResponse(rawTopAlbums);
+    const releaseGroups = await getTopReleaseGroups(username, period, limit);
+    return transformListenBrainzResponse(releaseGroups);
   };
 
   try {
-    // Updated generic type for handleCaching
     const data = await handleCaching<MinimizedAlbum[]>({
       cacheKey,
       fetchDataFunction,
@@ -128,61 +151,80 @@ export async function GET(req: NextRequest) {
       isNotFound: isResultNotFound,
       notFoundValue: notFoundReturnValue,
       notFoundCacheExpirySeconds,
-      // notFoundRedisPlaceholder can be left to default if 'NOT_FOUND_PLACEHOLDER' is acceptable
     });
 
-    // If data matches notFoundReturnValue, it means it was either a cached "not found"
-    // or a fresh fetch that resulted in "not found".
-    // The client should receive this structured response.
-    const lastFmAlbumCount = data ? data.length : 0;
-    lastfmAlbumCount.inc({ period }, lastFmAlbumCount);
-
-    logger.info(
-      CTX,
-      `Metrics for username: ${username}, period: ${period} - Last.fm albums: ${lastFmAlbumCount}`
-    );
-    logger.info(
-      CTX,
-      `Successfully fetched ${lastFmAlbumCount} albums for username: ${username}, period: ${period}`
-    );
-
-    // No share record is written here. This route is a pure read, which is what
-    // makes it CDN-cacheable: it previously minted a unique nanoid per request, so
-    // every response body differed and nothing could ever be shared between users.
-    // Share records are now created on demand by POST /api/share.
     const albums = data || [];
+    lastfmAlbumCount.inc({ period }, albums.length);
+
+    logger.info(
+      CTX,
+      `Successfully fetched ${albums.length} albums for username: ${username}, period: ${period}`
+    );
 
     if (albums.length === 0) {
-      // Negative results get a short edge TTL so a user who has just started
-      // scrobbling isn't stuck with an empty grid at the edge.
       return respond(
         200,
-        { albums, spotify: {} },
-        cacheHeaders({ cdn: ALBUMS_NOT_FOUND_TTL, browser: 0, swr: 600 })
+        { albums: [], spotify: {}, reason: 'stats_unavailable' },
+        cacheHeaders({ cdn: ALBUMS_NOT_FOUND_TTL, browser: 0, swr: 120 })
       );
     }
 
-    // Resolved here rather than by the client, which used to fire one request per
-    // album after the grid had already rendered. The server has the album list and
-    // a warm Spotify token, so it can answer in the same response.
-    const { links, complete } = await resolveSpotifyLinks(albums);
+    const [
+      { albums: enrichedAlbums, complete: discogsComplete },
+      { links, complete: spotifyComplete },
+    ] = await Promise.all([
+      enrichMissingCoverArt(albums),
+      resolveSpotifyLinks(albums),
+    ]);
+
+    const allComplete = discogsComplete && spotifyComplete;
+    const swr = Math.min(cacheExpirySeconds, 3600);
 
     return respond(
       200,
-      { albums, spotify: links },
-      complete
-        ? // Edge TTL deliberately matches the Redis TTL, so the CDN can never
-          // serve data older than the origin would have.
-          cacheHeaders({ cdn: cacheExpirySeconds, browser: 60, swr: 86400 })
-        : // Some links are still unresolved. Cache this only briefly, or a
-          // partial answer would be frozen at the edge for the full hour.
-          cacheHeaders({ cdn: 30, browser: 0, swr: 60 })
+      { albums: enrichedAlbums, spotify: links },
+      allComplete
+        ? cacheHeaders({ cdn: cacheExpirySeconds, browser: 60, swr })
+        : cacheHeaders({ cdn: 30, browser: 0, swr: 60 })
     );
   } catch (error) {
-    let detailedErrorMessage = 'An unexpected error occurred';
-    if (error instanceof Error) {
-      detailedErrorMessage = error.message;
+    if (error instanceof ListenBrainzUserNotFoundError) {
+      if (!isRedisCacheCircuitOpen()) {
+        try {
+          await redis.setex(userNotFoundKey, USER_NOT_FOUND_TTL, '1');
+          recordRedisCacheSuccess();
+        } catch {
+          recordRedisCacheFailure();
+        }
+      }
+      logger.info(CTX, `ListenBrainz user not found: ${username}`);
+      return respond(
+        404,
+        {
+          message:
+            'ListenBrainz user not found. Please check the username and try again.',
+        },
+        cacheHeaders({ cdn: 60, browser: 0 })
+      );
     }
+
+    if (error instanceof ListenBrainzRateLimitError) {
+      logger.warn(
+        CTX,
+        `ListenBrainz rate limited for ${username}/${period} (retryAfter=${error.retryAfterSeconds}s)`
+      );
+      return respond(
+        429,
+        {
+          message:
+            'ListenBrainz is temporarily rate-limiting requests. Please try again shortly.',
+        },
+        { ...NO_STORE, 'Retry-After': String(error.retryAfterSeconds) }
+      );
+    }
+
+    const detailedErrorMessage =
+      error instanceof Error ? error.message : 'An unexpected error occurred';
     logger.error(
       CTX,
       `Error for ${username}/${period}: ${detailedErrorMessage}`
@@ -194,9 +236,7 @@ export async function GET(req: NextRequest) {
         : 'Error fetching albums';
 
     const errorDetail =
-      process.env.NODE_ENV === 'production'
-        ? undefined // Omit detailed error in production
-        : detailedErrorMessage;
+      process.env.NODE_ENV === 'production' ? undefined : detailedErrorMessage;
 
     return respond(500, { message: responseMessage, error: errorDetail });
   }

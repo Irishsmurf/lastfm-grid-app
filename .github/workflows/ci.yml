@@ -39,9 +39,12 @@ jobs:
         env:
           LASTFM_API_KEY: ci-placeholder
           LASTFM_BASE_URL: https://ws.audioscrobbler.com/2.0/
+          LISTENBRAINZ_TOKEN: ci-placeholder
+          DISCOGS_API_TOKEN: ci-placeholder
           SPOTIFY_CLIENT_ID: ci-placeholder
           SPOTIFY_CLIENT_SECRET: ci-placeholder
           REDIS_URL: redis://127.0.0.1:6379
+          NEXT_PUBLIC_BASE_URL: https://lastfm.paddez.com
           NEXT_PUBLIC_GA_MEASUREMENT_ID: G-PLACEHOLDER
           NEXT_PUBLIC_FIREBASE_API_KEY: ci-placeholder
           NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN: ci.firebaseapp.com
@@ -70,9 +73,12 @@ jobs:
         env:
           LASTFM_API_KEY: ci-placeholder
           LASTFM_BASE_URL: https://ws.audioscrobbler.com/2.0/
+          LISTENBRAINZ_TOKEN: ci-placeholder
+          DISCOGS_API_TOKEN: ci-placeholder
           SPOTIFY_CLIENT_ID: ci-placeholder
           SPOTIFY_CLIENT_SECRET: ci-placeholder
           REDIS_URL: redis://127.0.0.1:6379
+          NEXT_PUBLIC_BASE_URL: https://lastfm.paddez.com
           NEXT_PUBLIC_GA_MEASUREMENT_ID: G-PLACEHOLDER
           NEXT_PUBLIC_FIREBASE_API_KEY: ci-placeholder
           NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN: ci.firebaseapp.com

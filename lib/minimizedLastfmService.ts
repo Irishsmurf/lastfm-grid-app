@@ -12,6 +12,7 @@ export interface MinimizedAlbum {
   artist: MinimizedAlbumArtist;
   imageUrl: string; // Storing only the large image URL
   mbid: string;
+  mbidType?: 'release' | 'release-group';
   playcount: number; // Storing as number
 }
 

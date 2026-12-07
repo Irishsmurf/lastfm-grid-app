@@ -16,9 +16,9 @@ export const defaultRemoteConfig = {
   ftue_enabled: true,
   welcome_message_variant: 'short_intro', // "none", "short_intro", "detailed_guide"
   welcome_message_text_short:
-    'Welcome to Gridify! Generate your Last.fm album grid below.',
+    'Welcome to ListenBrainz Album Collage! Generate your album grid below.',
   welcome_message_text_detailed:
-    "Get started with Gridify in 3 simple steps: 1. Enter your Last.fm username. 2. Choose a time period. 3. Click 'Generate Grid'!",
+    "Get started in 3 simple steps: 1. Enter your ListenBrainz username. 2. Choose a time period. 3. Click 'Generate Grid'!",
   highlight_initial_action: 'username_input', // "none", "username_input", "generate_button"
   prefill_example_username: false,
   example_username_value: 'musiclover123',

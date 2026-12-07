@@ -72,7 +72,7 @@ export const apiRequestDuration = getOrCreateHistogram(
   'api_request_duration_seconds',
   'Duration of API requests in seconds',
   ['method', 'route'],
-  [0.1, 0.5, 1, 1.5, 2, 5]
+  [0.1, 0.5, 1, 1.5, 2, 5, 10]
 );
 
 // Labelled by period only. `username` was previously a label, which gave this
@@ -80,6 +80,6 @@ export const apiRequestDuration = getOrCreateHistogram(
 // series, so process memory and the /api/metrics response grew without limit.
 export const lastfmAlbumCount = getOrCreateCounter(
   'lastfm_album_count',
-  'Number of albums returned from the Last.fm API',
+  'Number of albums returned by /api/albums',
   ['period']
 );

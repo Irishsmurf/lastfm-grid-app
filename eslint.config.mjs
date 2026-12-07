@@ -11,6 +11,16 @@ const compat = new FlatCompat({
 });
 
 const eslintConfig = [
+  {
+    ignores: [
+      '.next/**',
+      'node_modules/**',
+      'public/sw.js',
+      'public/sw.js.map',
+      'public/workbox-*.js',
+      'public/workbox-*.js.map',
+    ],
+  },
   ...compat.extends('next/core-web-vitals', 'next/typescript'),
   // Add a custom configuration object for TypeScript rules
   {

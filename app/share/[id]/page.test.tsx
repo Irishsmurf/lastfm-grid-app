@@ -24,6 +24,11 @@ jest.mock('next/image', () => ({
 const mockFetch = jest.fn();
 global.fetch = mockFetch;
 
+const ALBUM_MBID_1 = '98e51301-f705-4c6d-a11e-07fa8874c483';
+const ALBUM_MBID_2 = '1f7751cb-a4d2-43d8-acfb-22bb0ab629a9';
+const ARTIST_MBID_A = 'e1194e66-e4f0-4351-9d26-ac95df530d0c';
+const ARTIST_MBID_B = '96855c21-b832-4366-ba12-0d2330c36a86';
+
 const mockSharedData: SharedGridData = {
   id: 'test-share-id',
   username: 'testuser',
@@ -31,16 +36,18 @@ const mockSharedData: SharedGridData = {
   albums: [
     {
       name: 'Album 1',
-      artist: { name: 'Artist A', mbid: 'artist-mbid-a' },
-      imageUrl: 'img1.jpg',
-      mbid: 'album-mbid-1',
+      artist: { name: 'Artist A', mbid: ARTIST_MBID_A },
+      imageUrl: 'https://archive.org/download/mbid-1/img1.jpg',
+      mbid: ALBUM_MBID_1,
+      mbidType: 'release-group',
       playcount: 10,
     },
     {
       name: 'Album 2',
-      artist: { name: 'Artist B', mbid: 'artist-mbid-b' },
-      imageUrl: 'img2.jpg',
-      mbid: 'album-mbid-2',
+      artist: { name: 'Artist B', mbid: ARTIST_MBID_B },
+      imageUrl: 'https://archive.org/download/mbid-2/img2.jpg',
+      mbid: ALBUM_MBID_2,
+      mbidType: 'release',
       playcount: 5,
     },
   ],
@@ -52,7 +59,7 @@ describe('SharePageClient', () => {
     jest.clearAllMocks();
   });
 
-  it('renders the grid from server-provided props', () => {
+  it('renders the grid from server-provided props and links release-group vs release properly', () => {
     render(
       <SharePageClient
         sharedData={mockSharedData}
@@ -61,9 +68,6 @@ describe('SharePageClient', () => {
       />
     );
 
-    // The username sits in its own <span> for styling, so the accessible-name
-    // algorithm joins it with the trailing text using a space even though
-    // nothing is rendered between them visually — match loosely.
     expect(
       screen.getByRole('heading', {
         name: new RegExp(`${mockSharedData.username}\\s*'s grid`),
@@ -72,23 +76,82 @@ describe('SharePageClient', () => {
     expect(
       screen.getByText((content) => content.includes('Last Week'))
     ).toBeInTheDocument();
-    expect(screen.getByText('Album 1')).toBeInTheDocument();
-    expect(screen.getByText('Artist A')).toBeInTheDocument();
-    expect(screen.getByText('Album 2')).toBeInTheDocument();
-    expect(screen.getByText('Artist B')).toBeInTheDocument();
+
+    expect(screen.getByText('Album 1').closest('a')).toHaveAttribute(
+      'href',
+      `https://musicbrainz.org/release-group/${ALBUM_MBID_1}`
+    );
+    expect(screen.getByText('Album 2').closest('a')).toHaveAttribute(
+      'href',
+      `https://musicbrainz.org/release/${ALBUM_MBID_2}`
+    );
+    expect(screen.getByText('Artist A').closest('a')).toHaveAttribute(
+      'href',
+      `https://musicbrainz.org/artist/${ARTIST_MBID_A}`
+    );
+  });
+
+  it('renders plain text instead of broken MusicBrainz links when MBIDs are missing and guards prototype keys', () => {
+    const unmapped: SharedGridData = {
+      ...mockSharedData,
+      albums: [
+        {
+          name: 'Unmapped Album',
+          artist: { name: 'Unmapped Artist', mbid: '' },
+          imageUrl: '',
+          mbid: 'toString',
+          playcount: 15,
+        },
+      ],
+    };
+
+    render(
+      <SharePageClient
+        sharedData={unmapped}
+        spotifyLinks={{}}
+        periodLabel="Last Week"
+      />
+    );
+
+    expect(screen.getByText('Unmapped Album').closest('a')).toBeNull();
+    expect(screen.getByText('Unmapped Artist').closest('a')).toBeNull();
+    expect(screen.queryByAltText('Spotify Playable Cue')).toBeNull();
+  });
+
+  it('uses dynamic grid columns for 4x4 grids', () => {
+    const sixteenAlbums: SharedGridData = {
+      ...mockSharedData,
+      albums: Array.from({ length: 16 }, (_, i) => ({
+        name: `Album ${i + 1}`,
+        artist: { name: `Artist ${i + 1}`, mbid: '' },
+        imageUrl: '',
+        mbid: '',
+        playcount: i + 1,
+      })),
+    };
+
+    render(
+      <SharePageClient
+        sharedData={sixteenAlbums}
+        spotifyLinks={{}}
+        periodLabel="Last Month"
+      />
+    );
+
+    expect(screen.getByTestId('shared-album-grid')).toHaveStyle(
+      'grid-template-columns: repeat(4, minmax(0, 1fr))'
+    );
   });
 
   it('makes no network requests — the server already resolved everything', () => {
     render(
       <SharePageClient
         sharedData={mockSharedData}
-        spotifyLinks={{ 'album-mbid-1': 'https://open.spotify.com/album/1' }}
+        spotifyLinks={{ [ALBUM_MBID_1]: 'https://open.spotify.com/album/1' }}
         periodLabel="Last Week"
       />
     );
 
-    // Previously this component re-fetched the share record it was already given
-    // and then fired one Spotify request per album.
     expect(mockFetch).not.toHaveBeenCalled();
   });
 
@@ -97,8 +160,8 @@ describe('SharePageClient', () => {
       <SharePageClient
         sharedData={mockSharedData}
         spotifyLinks={{
-          'album-mbid-1': 'https://open.spotify.com/album/1',
-          'album-mbid-2': null,
+          [ALBUM_MBID_1]: 'https://open.spotify.com/album/1',
+          [ALBUM_MBID_2]: null,
         }}
         periodLabel="Last Week"
       />
@@ -114,8 +177,6 @@ describe('SharePageClient', () => {
       'https://open.spotify.com/album/1'
     );
 
-    // One cue image for the linked album, one overlay logo — and nothing for the
-    // album without a link.
     expect(screen.getAllByAltText('Spotify Playable Cue')).toHaveLength(1);
     expect(screen.getAllByAltText('Play on Spotify')).toHaveLength(1);
   });

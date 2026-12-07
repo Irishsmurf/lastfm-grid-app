@@ -7,30 +7,64 @@ import { logger } from '@/utils/logger';
  */
 const globalForRedis = globalThis as unknown as { __redis?: Redis };
 
+function createUnavailableClient(): Redis {
+  const fail = () => Promise.reject(new Error('REDIS_URL is not configured'));
+  return {
+    get: fail,
+    mget: fail,
+    set: fail,
+    setex: fail,
+    del: fail,
+    ping: fail,
+    incr: fail,
+    expire: fail,
+    on: () => undefined,
+    once: () => undefined,
+    off: () => undefined,
+    disconnect: () => undefined,
+  } as unknown as Redis;
+}
+
 function createClient(): Redis {
-  const client = new Redis(process.env.REDIS_URL as string, {
+  const rawUrl = process.env.REDIS_URL?.trim();
+  if (!rawUrl) {
+    logger.error(
+      'Redis',
+      'REDIS_URL is not configured; Redis operations will fail fast.'
+    );
+    return createUnavailableClient();
+  }
+
+  const client = new Redis(rawUrl, {
     // Without this, importing this module opens a socket immediately — including
     // in build-time static generation workers that never issue a command, and in
     // every cold-started lambda whether or not the request touches Redis.
     lazyConnect: true,
 
-    // Bounded so a slow or unreachable Redis surfaces quickly instead of holding
-    // a request open. These are deliberately generous: handleCaching degrades to
-    // an uncached fetch when a read fails, so a timeout costs latency, not a 500.
-    connectTimeout: 3000,
-    commandTimeout: 1500,
+    // socketTimeout sits below commandTimeout so half-open sockets left behind
+    // by serverless freeze/thaw are torn down and reconnected cleanly rather
+    // than blackholing every command for commandTimeout indefinitely.
+    socketTimeout: 1000,
+    connectTimeout: 1500,
+    commandTimeout: 2000,
     maxRetriesPerRequest: 2,
 
-    // Left enabled so commands issued during a brief reconnect are queued rather
-    // than failing outright.
+    // Left enabled so commands issued during initial connect / brief reconnect
+    // queue instead of rejecting cold-start calls prematurely.
     enableOfflineQueue: true,
+    enableReadyCheck: false,
     keepAlive: 30000,
 
-    retryStrategy: (times: number) => Math.min(times * 200, 2000),
+    retryStrategy: (times: number) => Math.min(times * 100, 2000),
   });
 
   client.on('error', (err: Error) => {
-    logger.error('Redis', `Connection error: ${err.message}`);
+    const detail = err.message || String(err);
+    const code = (err as NodeJS.ErrnoException).code;
+    logger.error(
+      'Redis',
+      `Connection error${code ? ` (${code})` : ''}: ${detail}`
+    );
   });
 
   client.on('reconnecting', () => {

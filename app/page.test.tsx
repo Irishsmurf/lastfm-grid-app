@@ -48,13 +48,23 @@ jest.mock('next/image', () => ({
     src,
     alt,
     className,
+    width,
+    height,
   }: {
     src: string;
     alt: string;
     className?: string;
+    width?: number;
+    height?: number;
   }) => (
     // eslint-disable-next-line @next/next/no-img-element
-    <img src={src} alt={alt} className={className} />
+    <img
+      src={src}
+      alt={alt}
+      className={className}
+      data-width={width}
+      data-height={height}
+    />
   ),
 }));
 
@@ -134,7 +144,7 @@ describe('Home Page - Grid Update Animations and Loading Spinner', () => {
   beforeEach(() => {
     mockFetch.mockClear();
     mockLocalStorage.clear();
-    mockLocalStorage.setItem('username', 'testuser');
+    mockLocalStorage.setItem('listenbrainz_username', 'testuser');
 
     mockFetch.mockImplementation(
       async (url: RequestInfo | URL): Promise<Partial<Response>> => {
@@ -168,7 +178,7 @@ describe('Home Page - Grid Update Animations and Loading Spinner', () => {
   test('full grid update cycle: initial load, fade-out, spinner, new grid fade-in', async () => {
     render(<Home />);
 
-    fireEvent.change(screen.getByPlaceholderText('LastFM Username'), {
+    fireEvent.change(screen.getByPlaceholderText('ListenBrainz Username'), {
       target: { value: 'testuser' },
     });
     const generateButton = screen.getByRole('button', {
@@ -315,7 +325,9 @@ describe('Home Page - Basic Rendering', () => {
 
   it('renders username input and generate button', () => {
     render(<Home />);
-    expect(screen.getByPlaceholderText('LastFM Username')).toBeInTheDocument();
+    expect(
+      screen.getByPlaceholderText('ListenBrainz Username')
+    ).toBeInTheDocument();
     expect(
       screen.getByRole('button', { name: 'Generate Grid' })
     ).toBeInTheDocument();
@@ -351,7 +363,7 @@ describe('Home Page - Analytics tracking', () => {
 
     render(<Home />);
 
-    fireEvent.change(screen.getByPlaceholderText('LastFM Username'), {
+    fireEvent.change(screen.getByPlaceholderText('ListenBrainz Username'), {
       target: { value: 'testuser' },
     });
     fireEvent.click(screen.getByRole('button', { name: 'Generate Grid' }));
@@ -361,10 +373,13 @@ describe('Home Page - Analytics tracking', () => {
     expect(mockedTrackEvent).toHaveBeenCalledWith(
       'generate_grid',
       expect.objectContaining({
-        username: 'testuser',
         time_range: '1month',
         grid_size: 9,
       })
+    );
+    expect(mockedTrackEvent).toHaveBeenCalledWith(
+      'generate_grid',
+      expect.not.objectContaining({ username: expect.anything() })
     );
     expect(mockedTrackEvent).not.toHaveBeenCalledWith(
       'generate_grid_failed',
@@ -372,15 +387,18 @@ describe('Home Page - Analytics tracking', () => {
     );
   });
 
-  it('tracks generate_grid_failed with time_range and error_reason on failure', async () => {
+  it('tracks generate_grid_failed with time_range and error_reason on 404 user not found', async () => {
     mockFetch.mockReset();
     mockFetch.mockImplementation(async (url: RequestInfo | URL) => {
       const urlString = url.toString();
       if (urlString.startsWith('/api/albums')) {
         return {
           ok: false,
-          status: 500,
-          json: async () => ({ message: 'Last.fm user not found' }),
+          status: 404,
+          json: async () => ({
+            message:
+              'ListenBrainz user not found. Please check the username and try again.',
+          }),
         };
       }
       return { ok: false, status: 404, json: async () => ({}) };
@@ -388,18 +406,21 @@ describe('Home Page - Analytics tracking', () => {
 
     render(<Home />);
 
-    fireEvent.change(screen.getByPlaceholderText('LastFM Username'), {
+    fireEvent.change(screen.getByPlaceholderText('ListenBrainz Username'), {
       target: { value: 'testuser' },
     });
     fireEvent.click(screen.getByRole('button', { name: 'Generate Grid' }));
 
-    await screen.findByText('Last.fm user not found');
+    await screen.findByText(
+      'ListenBrainz user not found. Please check the username and try again.'
+    );
 
     expect(mockedTrackEvent).toHaveBeenCalledWith(
       'generate_grid_failed',
       expect.objectContaining({
         time_range: '1month',
-        error_reason: 'Last.fm user not found',
+        error_reason:
+          'ListenBrainz user not found. Please check the username and try again.',
       })
     );
     expect(mockedTrackEvent).not.toHaveBeenCalledWith(
@@ -408,7 +429,7 @@ describe('Home Page - Analytics tracking', () => {
     );
   });
 
-  it('tracks share_grid with username and shared_id when Share button is clicked', async () => {
+  it('tracks share_grid with shared_id (no username) when Share button is clicked', async () => {
     const writeText = jest.fn().mockResolvedValue(undefined);
     Object.assign(navigator, {
       clipboard: { writeText },
@@ -439,7 +460,7 @@ describe('Home Page - Analytics tracking', () => {
 
     render(<Home />);
 
-    fireEvent.change(screen.getByPlaceholderText('LastFM Username'), {
+    fireEvent.change(screen.getByPlaceholderText('ListenBrainz Username'), {
       target: { value: 'testuser' },
     });
     fireEvent.click(screen.getByRole('button', { name: 'Generate Grid' }));
@@ -456,13 +477,9 @@ describe('Home Page - Analytics tracking', () => {
       expect.objectContaining({ method: 'POST' })
     );
 
-    expect(mockedTrackEvent).toHaveBeenCalledWith(
-      'share_grid',
-      expect.objectContaining({
-        username: 'testuser',
-        shared_id: 'test-share-id',
-      })
-    );
+    expect(mockedTrackEvent).toHaveBeenCalledWith('share_grid', {
+      shared_id: 'test-share-id',
+    });
   });
 
   it('tracks view_toggle with direction "to_jpg" when the Grid⇄JPG toggle is clicked', async () => {
@@ -532,7 +549,7 @@ describe('Home Page - Analytics tracking', () => {
 
       render(<Home />);
 
-      fireEvent.change(screen.getByPlaceholderText('LastFM Username'), {
+      fireEvent.change(screen.getByPlaceholderText('ListenBrainz Username'), {
         target: { value: 'testuser' },
       });
       fireEvent.click(screen.getByRole('button', { name: 'Generate Grid' }));
@@ -591,7 +608,7 @@ describe('Home Page - Analytics tracking', () => {
 
     render(<Home />);
 
-    fireEvent.change(screen.getByPlaceholderText('LastFM Username'), {
+    fireEvent.change(screen.getByPlaceholderText('ListenBrainz Username'), {
       target: { value: 'testuser' },
     });
     fireEvent.click(screen.getByRole('button', { name: 'Generate Grid' }));
@@ -605,10 +622,7 @@ describe('Home Page - Analytics tracking', () => {
     mockedTrackEvent.mockClear();
     fireEvent.click(spotifyLinks[0]);
 
-    expect(mockedTrackEvent).toHaveBeenCalledWith(
-      'spotify_link_click',
-      expect.objectContaining({ username: 'testuser' })
-    );
+    expect(mockedTrackEvent).toHaveBeenCalledWith('spotify_link_click', {});
   });
 });
 
@@ -622,7 +636,7 @@ describe('Home Page - JPG label toggle cache invalidation', () => {
 
   beforeEach(() => {
     mockLocalStorage.clear();
-    mockLocalStorage.setItem('username', 'testuser');
+    mockLocalStorage.setItem('listenbrainz_username', 'testuser');
 
     mockFetch.mockReset();
     mockFetch.mockImplementation(async (url: RequestInfo | URL) => {
@@ -753,5 +767,168 @@ describe('Home Page - JPG label toggle cache invalidation', () => {
       'src',
       'data:image/jpeg;base64,gen-4'
     );
+  });
+});
+
+describe('Home Page - ListenBrainz UX, non-square canvas, and CORS fallback', () => {
+  const RG_UUID = '98e51301-f705-4c6d-a11e-07fa8874c483';
+  const ARTIST_UUID = 'e1194e66-e4f0-4351-9d26-ac95df530d0c';
+
+  beforeEach(() => {
+    mockLocalStorage.clear();
+    mockFetch.mockReset();
+  });
+
+  it('shows stats_unavailable guidance with quick-switch buttons and loads when clicked', async () => {
+    mockFetch
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          albums: [],
+          spotify: {},
+          reason: 'stats_unavailable',
+        }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          albums: [
+            {
+              name: 'Sick Scenes',
+              artist: { name: 'Los Campesinos!', mbid: ARTIST_UUID },
+              imageUrl: '',
+              mbid: RG_UUID,
+              mbidType: 'release-group',
+              playcount: 42,
+            },
+            {
+              name: 'Unmapped',
+              artist: { name: 'Unknown Artist', mbid: '' },
+              imageUrl: '',
+              mbid: '',
+              playcount: 10,
+            },
+          ],
+          spotify: {
+            [RG_UUID]: null,
+            'unmapped:unknown artist::unmapped': null,
+          },
+        }),
+      });
+
+    render(<Home />);
+
+    fireEvent.change(screen.getByPlaceholderText('ListenBrainz Username'), {
+      target: { value: 'paddez' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Generate Grid' }));
+
+    await screen.findByText(/has not calculated stats for this user/i);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Last Month' }));
+    const grid = await screen.findByTestId('album-grid-container');
+
+    expect(grid).toBeVisible();
+    expect(screen.getByText('Sick Scenes').closest('a')).toHaveAttribute(
+      'href',
+      `https://musicbrainz.org/release-group/${RG_UUID}`
+    );
+    expect(screen.getByText('Unmapped').closest('a')).toBeNull();
+    expect(screen.getByText('Unknown Artist').closest('a')).toBeNull();
+  });
+
+  it('uses non-square 1800x1200 canvas height for 5 albums and retries via /_next/image on CORS failure', async () => {
+    const originalGetContext = HTMLCanvasElement.prototype.getContext;
+    const originalToDataURL = HTMLCanvasElement.prototype.toDataURL;
+    const srcDescriptor = Object.getOwnPropertyDescriptor(
+      HTMLImageElement.prototype,
+      'src'
+    );
+    const loadedSrcs: string[] = [];
+
+    const fakeCtx = {
+      fillStyle: '',
+      font: '',
+      textAlign: '',
+      imageSmoothingEnabled: false,
+      imageSmoothingQuality: '',
+      fillRect: jest.fn(),
+      drawImage: jest.fn(),
+      fillText: jest.fn(),
+      measureText: jest.fn(() => ({ width: 10 })),
+    };
+    HTMLCanvasElement.prototype.getContext = jest.fn(
+      () => fakeCtx
+    ) as unknown as typeof HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.toDataURL = jest.fn(
+      () => 'data:image/jpeg;base64,five-album-jpg'
+    );
+
+    Object.defineProperty(HTMLImageElement.prototype, 'src', {
+      configurable: true,
+      get() {
+        return this._src ?? '';
+      },
+      set(value: string) {
+        this._src = value;
+        loadedSrcs.push(value);
+        // Simulate CORS failure on direct archive.org load, succeeding on /_next/image retry
+        if (
+          value.startsWith('https://archive.org/') &&
+          typeof this.onerror === 'function'
+        ) {
+          Promise.resolve().then(() => this.onerror(new Event('error')));
+        } else if (typeof this.onload === 'function') {
+          Promise.resolve().then(() => this.onload(new Event('load')));
+        }
+      },
+    });
+
+    try {
+      const fiveAlbums = Array.from({ length: 5 }, (_, i) => ({
+        name: `Album ${i + 1}`,
+        artist: { name: `Artist ${i + 1}`, mbid: '' },
+        imageUrl: `https://archive.org/download/mbid-${i}/cover.jpg`,
+        mbid: '',
+        playcount: 10 + i,
+      }));
+
+      mockFetch.mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          albums: fiveAlbums,
+          spotify: Object.fromEntries(
+            fiveAlbums.map((a) => [
+              `unmapped:${a.artist.name.toLowerCase()}::${a.name.toLowerCase()}`,
+              null,
+            ])
+          ),
+        }),
+      });
+
+      render(<Home />);
+
+      fireEvent.change(screen.getByPlaceholderText('ListenBrainz Username'), {
+        target: { value: 'paddez' },
+      });
+      fireEvent.click(screen.getByRole('button', { name: 'Generate Grid' }));
+
+      await screen.findByTestId('album-grid-container');
+
+      fireEvent.click(screen.getByRole('button', { name: /Convert to JPG/ }));
+      const jpgImg = await screen.findByAltText('Album Grid JPG');
+
+      expect(jpgImg).toHaveAttribute('data-width', '1800');
+      expect(jpgImg).toHaveAttribute('data-height', '1200');
+      expect(loadedSrcs.some((s) => s.startsWith('/_next/image?url='))).toBe(
+        true
+      );
+    } finally {
+      if (srcDescriptor) {
+        Object.defineProperty(HTMLImageElement.prototype, 'src', srcDescriptor);
+      }
+      HTMLCanvasElement.prototype.getContext = originalGetContext;
+      HTMLCanvasElement.prototype.toDataURL = originalToDataURL;
+    }
   });
 });

@@ -1,4 +1,9 @@
 import { redis } from '@/lib/redis';
+import {
+  isRedisCacheCircuitOpen,
+  recordRedisCacheFailure,
+  recordRedisCacheSuccess,
+} from '@/lib/redisCircuit';
 import { logger } from '@/utils/logger';
 
 /**
@@ -66,16 +71,26 @@ export async function handleCaching<T>({
   notFoundRedisPlaceholder = 'NOT_FOUND_PLACEHOLDER',
   isTransient,
 }: HandleCachingParams<T>): Promise<T | null> {
+  const existingBeforeRead = inFlight.get(cacheKey);
+  if (existingBeforeRead) {
+    logger.info('Cache', `Joining in-flight fetch for ${cacheKey}`);
+    return existingBeforeRead as Promise<T | null>;
+  }
+
   // --- Cache read. A Redis failure here degrades to an uncached fetch rather
   // than failing the request: a Redis blip used to surface as a 500.
   let cachedDataString: string | null = null;
-  try {
-    cachedDataString = await redis.get(cacheKey);
-  } catch (error) {
-    logger.warn(
-      'Cache',
-      `Cache read failed for ${cacheKey}, serving uncached: ${error instanceof Error ? error.message : String(error)}`
-    );
+  if (!isRedisCacheCircuitOpen()) {
+    try {
+      cachedDataString = await redis.get(cacheKey);
+      recordRedisCacheSuccess();
+    } catch (error) {
+      recordRedisCacheFailure();
+      logger.warn(
+        'Cache',
+        `Cache read failed for ${cacheKey}, serving uncached: ${error instanceof Error ? error.message : String(error)}`
+      );
+    }
   }
 
   if (cachedDataString) {
@@ -143,35 +158,40 @@ export async function handleCaching<T>({
 
     // Cache writes are best-effort: the data is already in hand, so a write
     // failure must not fail a request that otherwise succeeded.
-    try {
-      if (isResultNotFound) {
-        if (notFoundCacheExpirySeconds && notFoundRedisPlaceholder) {
+    if (!isRedisCacheCircuitOpen()) {
+      try {
+        if (isResultNotFound) {
+          if (notFoundCacheExpirySeconds && notFoundRedisPlaceholder) {
+            logger.info(
+              'Cache',
+              `Caching NOT_FOUND placeholder for ${cacheKey} for ${notFoundCacheExpirySeconds}s`
+            );
+            await redis.setex(
+              cacheKey,
+              notFoundCacheExpirySeconds,
+              notFoundRedisPlaceholder
+            );
+            recordRedisCacheSuccess();
+          }
+        } else {
           logger.info(
             'Cache',
-            `Caching NOT_FOUND placeholder for ${cacheKey} for ${notFoundCacheExpirySeconds}s`
+            `Caching fresh data for ${cacheKey} for ${cacheExpirySeconds}s`
           );
           await redis.setex(
             cacheKey,
-            notFoundCacheExpirySeconds,
-            notFoundRedisPlaceholder
+            cacheExpirySeconds,
+            JSON.stringify(freshData)
           );
+          recordRedisCacheSuccess();
         }
-      } else {
-        logger.info(
+      } catch (error) {
+        recordRedisCacheFailure();
+        logger.warn(
           'Cache',
-          `Caching fresh data for ${cacheKey} for ${cacheExpirySeconds}s`
-        );
-        await redis.setex(
-          cacheKey,
-          cacheExpirySeconds,
-          JSON.stringify(freshData)
+          `Cache write failed for ${cacheKey}: ${error instanceof Error ? error.message : String(error)}`
         );
       }
-    } catch (error) {
-      logger.warn(
-        'Cache',
-        `Cache write failed for ${cacheKey}: ${error instanceof Error ? error.message : String(error)}`
-      );
     }
 
     return freshData;

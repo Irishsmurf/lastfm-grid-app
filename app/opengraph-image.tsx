@@ -1,6 +1,6 @@
 import { ImageResponse } from 'next/og';
 
-export const alt = 'LastFM Album Collage Generator';
+export const alt = 'ListenBrainz Album Collage Generator';
 export const size = { width: 1200, height: 630 };
 export const contentType = 'image/png';
 
@@ -68,7 +68,7 @@ export default function Image() {
               lineHeight: 1.1,
             }}
           >
-            LastFM Album Collage
+            ListenBrainz Album Collage
           </div>
           <div style={{ fontSize: 26, color: '#aaaaaa', lineHeight: 1.4 }}>
             Turn your listening history into a shareable album art grid

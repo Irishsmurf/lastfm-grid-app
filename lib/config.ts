@@ -8,7 +8,7 @@
  * Plain constants are honest about that and keep Firebase out of the API routes.
  */
 
-/** How long a successful Last.fm album list stays cached, by period. */
+/** How long a successful ListenBrainz album list stays cached, by period. */
 const ALBUMS_TTL_BY_PERIOD: Record<string, number> = {
   '7day': 1800, // 30m — moves fastest
   '1month': 3600,
@@ -40,6 +40,12 @@ export const SPOTIFY_LINK_TTL = 2592000; // 30d
 
 /** "Spotify genuinely has no match" is a stable fact; safe to hold for a day. */
 export const SPOTIFY_NOT_FOUND_TTL = 86400; // 24h
+
+/** Discogs cover art URLs for an album are stable; safe to hold for 30 days. */
+export const DISCOGS_COVER_TTL = 2592000; // 30d
+
+/** "Discogs has no cover match" is held for 24h before retrying. */
+export const DISCOGS_NOT_FOUND_TTL = 86400; // 24h
 
 /**
  * Cache-Control builder.
@@ -73,6 +79,7 @@ export function cacheHeaders(opts: {
   const browserValue = [
     'public',
     `max-age=${browser}`,
+    browser === 0 ? 'must-revalidate' : null,
     immutable ? 'immutable' : null,
   ]
     .filter(Boolean)

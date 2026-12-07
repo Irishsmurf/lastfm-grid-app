@@ -172,4 +172,28 @@ describe('GET /api/spotify-link', () => {
     expect(response.status).toBe(200);
     expect(body.spotifyUrl).toBeNull();
   });
+
+  it('returns 400 when albumName or artistName is overly long or has control chars', async () => {
+    const tooLong = await GET(makeRequest('a'.repeat(201), 'Artist'));
+    expect(tooLong.status).toBe(400);
+
+    const withControl = await GET(makeRequest('Album\nEvil', 'Artist'));
+    expect(withControl.status).toBe(400);
+    expect(redis.get).not.toHaveBeenCalled();
+  });
+
+  it('returns no-store headers when lookup fails transiently', async () => {
+    (redis.get as jest.Mock).mockResolvedValue(null);
+    mockSearchAlbum.mockResolvedValue({ spotifyUrl: null, transient: true });
+
+    const response = await GET(makeRequest('Transient Album', 'Some Artist'));
+    const body = await response.json();
+
+    expect(response.status).toBe(200);
+    expect(body).toEqual({ spotifyUrl: null, transient: true });
+    expect(response.headers.get('Cache-Control')).toBe(
+      'no-store, must-revalidate'
+    );
+    expect(redis.setex).not.toHaveBeenCalled();
+  });
 });
